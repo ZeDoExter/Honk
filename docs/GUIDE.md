@@ -543,14 +543,14 @@ import honk from "ZeDoExter/Honk@v1.1.0";
 import honk_redis from "../Honk/redis";
 import honk_pg from "../Honk/postgres";
 
-// Redis (TCP or "unix:/var/run/redis/redis.sock")
-var rd, rok = honk_redis::redis_connect("127.0.0.1", 6379);
+// Redis (TCP, TLS via "rediss://host", or "unix:/var/run/redis/redis.sock")
+var rd, rok = honk_redis::redis_connect("rediss://my-redis.upstash.io", 6379);
 rd.set("session:1", "ada", 3600);           // SET with EX 3600
 let val, hit = rd.get("session:1", app.tmp);
 rd.publish("room:lobby", "hello");
 
-// PostgreSQL (TCP or "unix:/var/run/postgresql/.s.PGSQL.5432", SCRAM-SHA-256)
-var pg, pok = honk_pg::pg_connect("127.0.0.1", 5432, "app", "secret", "appdb");
+// PostgreSQL (plain TCP/Unix, or cloud TLS via pg_connect_tls / sslmode="verify-full")
+var pg, pok = honk_pg::pg_connect_tls("db.neon.tech", 5432, "app", "secret", "appdb");
 var pb: u8[>..] = [];
 var p = honk_pg::pg_params(pb);
 p.add(42);

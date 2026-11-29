@@ -25,6 +25,11 @@ extern fn hsock_connect_unix(path: const u8[:], timeout_ms: i32) -> i32;
 extern fn hsock_send_all(fd: i32, data: const u8[:], timeout_ms: i32) -> i64;
 extern fn hsock_recv_some(fd: i32, out: u8[>..]&, max_bytes: i64, timeout_ms: i32) -> i64;
 extern fn hsock_close(fd: i32) -> i32;
+extern fn hsock_tls_upgrade(fd: i32, host: const u8[:], ca_file: const u8[:], verify_mode: i32, timeout_ms: i32) -> i64;
+extern fn hsock_tls_err() -> i32;
+extern fn hsock_tls_send_all(handle: i64, data: const u8[:], timeout_ms: i32) -> i64;
+extern fn hsock_tls_recv_some(handle: i64, out: u8[>..]&, max_bytes: i64, timeout_ms: i32) -> i64;
+extern fn hsock_tls_close(handle: i64) -> i32;
 
 const PG_MAX_MSG: i64 = 16777216; // 16 MiB cap on a single backend message
 const PG_MAX_COLS: i64 = 128;
@@ -41,6 +46,7 @@ const OID_JSONB: i32 = 3802;
 
 struct Pg {
     fd: i32,
+    tls: i64,
     timeout_ms: i32,
     rx: u8[4096],
     rx_pos: i64,
@@ -100,7 +106,11 @@ fn pg_rx_fill(pg: Pg&) -> bool {
     pg.rx_pos = 0;
     pg.rx_len = 0;
     var tmp: u8[>..] = [];
-    let n = hsock_recv_some(pg.fd, tmp, 4096, pg.timeout_ms);
+    let n = if pg.tls != 0 {
+        hsock_tls_recv_some(pg.tls, tmp, 4096, pg.timeout_ms)
+    } else {
+        hsock_recv_some(pg.fd, tmp, 4096, pg.timeout_ms)
+    };
     if n <= 0 { return false; }
     for i in n { pg.rx[i] = tmp[i]; }
     pg.rx_len = n;
@@ -137,12 +147,21 @@ fn pg_read_msg(pg: Pg&, out: u8[>..]&) -> u8, i64, i64, bool {
     return tag, off, body_len, true;
 }
 
+fn pg_send_raw(pg: Pg&, data: const u8[:]) -> bool {
+    let n = if pg.tls != 0 {
+        hsock_tls_send_all(pg.tls, data, pg.timeout_ms)
+    } else {
+        hsock_send_all(pg.fd, data, pg.timeout_ms)
+    };
+    return n == data.len;
+}
+
 fn pg_send_msg(pg: Pg&, tag: u8, body: const u8[:]) -> bool {
     var frame: u8[>..] = [];
     if tag != 0 { frame.push(tag); }
     push_be32(frame, (body.len + 4) as! u32);
     frame.append(body);
-    return hsock_send_all(pg.fd, frame[..], pg.timeout_ms) == frame.len;
+    return pg_send_raw(pg, frame[..]);
 }
 
 fn pg_extract_err(pg: Pg&, body: const u8[:]) {
@@ -306,19 +325,78 @@ fn pg_scram_sha256(pg: Pg&, password: const u8[:]) -> bool {
 // Connect to PostgreSQL over TCP (`"127.0.0.1"`, 5432) or Unix socket
 // (`"unix:/var/run/postgresql/.s.PGSQL.5432"`, 0). Authenticates via Trust,
 // CleartextPassword, or SCRAM-SHA-256.
+//
+// `sslmode`: `"disable"` (default, plain TCP), `"require"` (TLS 1.2/1.3 via
+// SSLRequest without CA verify), or `"verify-full"` (TLS 1.2/1.3 + strict CA
+// and hostname/IP SAN verification; `ca_file == ""` uses OS default CA store).
 fn pg_connect(host: const u8[:], port: i32, user: const u8[:], password: const u8[:],
-              database: const u8[:], timeout_ms: i32 = 5000) -> Pg, bool {
+              database: const u8[:], timeout_ms: i32 = 5000,
+              sslmode: const u8[:] = "disable", ca_file: const u8[:] = "") -> Pg, bool {
     var pg = Pg {
-        fd: -1, timeout_ms: timeout_ms,
+        fd: -1, tls: 0, timeout_ms: timeout_ms,
         rx: [0; 4096], rx_pos: 0, rx_len: 0,
         err_buf: [0; 256], err_len: 0,
     };
-    if host.len > 5 && host[..5] == "unix:" {
+    var use_tls = false;
+    var verify_mode: i32 = 1;
+    if sslmode == "disable" {
+        use_tls = false;
+    } else if sslmode == "require" {
+        use_tls = true;
+        verify_mode = 0;
+    } else if sslmode == "verify-full" {
+        use_tls = true;
+        verify_mode = 1;
+    } else {
+        pg_set_err(pg, "invalid sslmode (use disable, require, or verify-full)");
+        return pg, false;
+    }
+
+    let is_unix = host.len > 5 && host[..5] == "unix:";
+    if is_unix {
+        if use_tls {
+            pg_set_err(pg, "tls not supported on unix sockets");
+            return pg, false;
+        }
         pg.fd = hsock_connect_unix(host[5..], timeout_ms);
     } else {
         pg.fd = hsock_connect_tcp(host, port, timeout_ms);
     }
     if pg.fd < 0 { pg_set_err(pg, "connect failed"); return pg, false; }
+
+    if use_tls {
+        // PostgreSQL SSLRequest: len=8 (BE32) + code=80877103 (0x04d2162f).
+        var sreq: u8[>..] = [];
+        push_be32(sreq, 8);
+        push_be32(sreq, 80877103);
+        if !pg_send_raw(pg, sreq[..]) {
+            pg_set_err(pg, "sslrequest send failed");
+            pg_close(pg);
+            return pg, false;
+        }
+        var srep: u8[>..] = [];
+        if !pg_read_exact(pg, 1, srep) {
+            pg_set_err(pg, "sslrequest read failed");
+            pg_close(pg);
+            return pg, false;
+        }
+        if srep[0] != 'S' {
+            pg_set_err(pg, if srep[0] == 'N' { "server does not support tls" } else { "unexpected sslrequest response" });
+            pg_close(pg);
+            return pg, false;
+        }
+        pg.tls = hsock_tls_upgrade(pg.fd, host, ca_file, verify_mode, timeout_ms);
+        if pg.tls == 0 {
+            let te = hsock_tls_err();
+            if te == 1 { pg_set_err(pg, "tls unavailable (libssl.so.3 not found)"); }
+            else if te == 2 { pg_set_err(pg, "tls ca load failed"); }
+            else if te == 4 { pg_set_err(pg, "tls certificate verification failed"); }
+            else { pg_set_err(pg, "tls handshake failed"); }
+            hsock_close(pg.fd);
+            pg.fd = -1;
+            return pg, false;
+        }
+    }
 
     // StartupMessage (no tag byte): len + 0x00030000 + "user\0...\0database\0...\0\0"
     var su: u8[>..] = [];
@@ -389,11 +467,22 @@ fn pg_connect(host: const u8[:], port: i32, user: const u8[:], password: const u
     return pg, false;
 }
 
+// Shorthand for cloud PostgreSQL (Supabase, Neon, RDS): `sslmode="verify-full"`.
+inline fn pg_connect_tls(host: const u8[:], port: i32, user: const u8[:], password: const u8[:],
+                         database: const u8[:], ca_file: const u8[:] = "",
+                         timeout_ms: i32 = 5000) -> Pg, bool {
+    return pg_connect(host, port, user, password, database, timeout_ms, "verify-full", ca_file);
+}
+
 fn pg_close(pg: Pg&) {
     if pg.fd >= 0 {
         // Best-effort Terminate ('X') message before closing.
         var empty: u8[1] = [0; 1];
         pg_send_msg(pg, 'X', empty[..0]);
+        if pg.tls != 0 {
+            hsock_tls_close(pg.tls);
+            pg.tls = 0;
+        }
         hsock_close(pg.fd);
         pg.fd = -1;
     }
@@ -518,7 +607,7 @@ fn pg_exec_params(pg: Pg&, sql: const u8[:], p: PgParams&) -> bool {
     pg.err_len = 0;
     var wire: u8[>..] = [];
     pg_append_extended_req(wire, sql, p.buf[..], p.offs[..p.n], p.lens[..p.n], false);
-    if hsock_send_all(pg.fd, wire[..], pg.timeout_ms) != wire.len {
+    if !pg_send_raw(pg, wire[..]) {
         pg_set_err(pg, "send query failed");
         return false;
     }
@@ -549,7 +638,7 @@ fn pg_query_json_core(pg: Pg&, sql: const u8[:], p: PgParams&, out: u8[>..]&, si
     pg.err_len = 0;
     var wire: u8[>..] = [];
     pg_append_extended_req(wire, sql, p.buf[..], p.offs[..p.n], p.lens[..p.n], true);
-    if hsock_send_all(pg.fd, wire[..], pg.timeout_ms) != wire.len {
+    if !pg_send_raw(pg, wire[..]) {
         pg_set_err(pg, "send query failed");
         return "", 0, false;
     }

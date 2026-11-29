@@ -2,12 +2,30 @@
 """End-to-end RESP2 Redis test harness (TCP + Unix socket, split-chunk, Pub/Sub)."""
 
 import os
+import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+
+
+def gen_self_signed(tmp_dir):
+    cert = os.path.join(tmp_dir, "redis_cert.pem")
+    key = os.path.join(tmp_dir, "redis_key.pem")
+    subprocess.run(
+        [
+            "openssl", "req", "-x509", "-newkey", "rsa:2048",
+            "-keyout", key, "-out", cert, "-days", "1", "-nodes",
+            "-subj", "/CN=localhost",
+            "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return cert, key
 
 
 def read_resp_cmd(rfile):
@@ -44,9 +62,12 @@ class MiniRedis:
         self.subs = {}  # channel -> list[socket]
         self.stop_flag = False
 
-    def handle(self, conn):
-        rfile = conn.makefile("rb")
+    def handle(self, conn, tls_ctx=None):
+        rfile = None
         try:
+            if tls_ctx is not None:
+                conn = tls_ctx.wrap_socket(conn, server_side=True)
+            rfile = conn.makefile("rb")
             while not self.stop_flag:
                 cmd = read_resp_cmd(rfile)
                 if cmd is None:
@@ -162,14 +183,21 @@ class MiniRedis:
                     conn.sendall(f":{len(targets)}\r\n".encode())
                 else:
                     conn.sendall(b"-ERR unknown command\r\n")
-        except (OSError, EOFError):
+        except (OSError, EOFError, ssl.SSLError):
             pass
         finally:
-            rfile.close()
-            conn.close()
+            if rfile is not None:
+                try:
+                    rfile.close()
+                except OSError:
+                    pass
+            try:
+                conn.close()
+            except OSError:
+                pass
 
 
-def serve_loop(sock, redis):
+def serve_loop(sock, redis, tls_ctx=None):
     sock.settimeout(0.2)
     while not redis.stop_flag:
         try:
@@ -178,13 +206,13 @@ def serve_loop(sock, redis):
             continue
         except OSError:
             break
-        threading.Thread(target=redis.handle, args=(conn,), daemon=True).start()
+        threading.Thread(target=redis.handle, args=(conn, tls_ctx), daemon=True).start()
 
 
 def main():
     binary = sys.argv[1] if len(sys.argv) > 1 else "./test/test_redis"
     label = sys.argv[2] if len(sys.argv) > 2 else "Release"
-    print(f"=== Running Redis RESP2 Suite [{label}] ({binary}) ===")
+    print(f"=== Running Redis RESP2 + TLS Suite [{label}] ({binary}) ===")
 
     redis = MiniRedis()
     tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -193,19 +221,35 @@ def main():
     port = tcp.getsockname()[1]
     tcp.listen(16)
 
+    tls_tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    tls_tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    tls_tcp.bind(("127.0.0.1", 0))
+    tls_port = tls_tcp.getsockname()[1]
+    tls_tcp.listen(16)
+
     tmp_dir = tempfile.mkdtemp(prefix="honk_redis_")
+    cert_pem, key_pem = gen_self_signed(tmp_dir)
+    tls_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    tls_ctx.load_cert_chain(cert_pem, key_pem)
+
     unix_path = os.path.join(tmp_dir, "redis.sock")
     usock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     usock.bind(unix_path)
     usock.listen(16)
 
-    t1 = threading.Thread(target=serve_loop, args=(tcp, redis), daemon=True)
-    t2 = threading.Thread(target=serve_loop, args=(usock, redis), daemon=True)
+    t1 = threading.Thread(target=serve_loop, args=(tcp, redis, None), daemon=True)
+    t2 = threading.Thread(target=serve_loop, args=(usock, redis, None), daemon=True)
+    t3 = threading.Thread(target=serve_loop, args=(tls_tcp, redis, tls_ctx), daemon=True)
     t1.start()
     t2.start()
+    t3.start()
 
     try:
-        r = subprocess.run([binary, str(port), unix_path], capture_output=True, text=True, timeout=30)
+        r = subprocess.run(
+            [binary, str(port), unix_path, str(tls_port), cert_pem],
+            capture_output=True, text=True, timeout=30,
+        )
         if r.returncode != 0:
             print(r.stdout)
             print(r.stderr, file=sys.stderr)
@@ -216,15 +260,13 @@ def main():
     finally:
         redis.stop_flag = True
         tcp.close()
+        tls_tcp.close()
         usock.close()
         t1.join(timeout=2)
         t2.join(timeout=2)
-        try:
-            os.unlink(unix_path)
-            os.rmdir(tmp_dir)
-        except OSError:
-            pass
-    print(f"=== REDIS RESP2 SUITE PASSED [{label}] ===\n")
+        t3.join(timeout=2)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    print(f"=== REDIS RESP2 + TLS SUITE PASSED [{label}] ===\n")
 
 
 if __name__ == "__main__":

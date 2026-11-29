@@ -1,5 +1,5 @@
-// test/test_redis.goose -- exercises opt-in `redis/` RESP2 client over TCP & Unix sockets.
-// Usage: ./test_redis <tcp_port> <unix_sock_path>
+// test/test_redis.goose -- exercises opt-in `redis/` RESP2 client over TCP, TLS, & Unix sockets.
+// Usage: ./test_redis <tcp_port> <unix_sock_path> <tls_port> <ca_pem>
 
 import std;
 import os;
@@ -7,11 +7,15 @@ import honk_redis from "../redis";
 
 fn main() {
     let a = args();
-    assert(a.len >= 3);
+    assert(a.len >= 5);
     let port_i, ok_p = parse_int(a[1]);
     assert(ok_p);
     let port = port_i as! i32;
     let unix_path = a[2];
+    let tls_port_i, ok_tp = parse_int(a[3]);
+    assert(ok_tp);
+    let tls_port = tls_port_i as! i32;
+    let ca_pem = a[4];
 
     // 1. TCP connection: PING, AUTH, SELECT, GET/SET/EX/NX, DEL, EXISTS, EXPIRE, TTL, INCR/INCRBY
     var r, ok = honk_redis::redis_connect("127.0.0.1", port, 2000);
@@ -115,5 +119,36 @@ fn main() {
     assert(!badok);
     rbad.redis_close();
 
-    print("ALL REDIS RESP2 CLIENT TESTS PASSED");
+    // 7. Redis TLS (`rediss://` + `redis_connect_tls`, IP SAN + DNS SNI + fail-closed)
+    var rt, rtok = honk_redis::redis_connect("rediss://127.0.0.1", tls_port, 3000, ca_pem);
+    assert(rtok);
+    assert(rt.ping());
+    assert(rt.auth("s3cr3t"));
+    assert(rt.set("tls_k", "tls_v", 60));
+    let tv, tvok = rt.get("tls_k", out);
+    assert(tvok && tv == "tls_v");
+    let tc, tcok = rt.incr("tls_hits");
+    assert(tcok && tc == 1);
+    rt.redis_close();
+
+    // DNS SNI (`localhost`) via redis_connect_tls
+    var rt_dns, tdns_ok = honk_redis::redis_connect_tls("localhost", tls_port, ca_pem, 3000);
+    assert(tdns_ok);
+    assert(rt_dns.ping());
+    let tv2, tv2ok = rt_dns.get("tls_k", out);
+    assert(tv2ok && tv2 == "tls_v");
+    rt_dns.redis_close();
+
+    // Explicit verify=false (unverified TLS)
+    var rt_nv, tnv_ok = honk_redis::redis_connect_tls("127.0.0.1", tls_port, "", 3000, false);
+    assert(tnv_ok);
+    assert(rt_nv.ping());
+    rt_nv.redis_close();
+
+    // Fail-closed: `rediss://` with default system CA against self-signed cert MUST fail
+    var rt_bad, tbad_ok = honk_redis::redis_connect("rediss://127.0.0.1", tls_port, 3000);
+    assert(!tbad_ok);
+    rt_bad.redis_close();
+
+    print("ALL REDIS RESP2 + TLS CLIENT TESTS PASSED");
 }

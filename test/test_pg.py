@@ -5,12 +5,30 @@ import base64
 import hashlib
 import hmac
 import os
+import shutil
 import socket
+import ssl
 import struct
 import subprocess
 import sys
 import tempfile
 import threading
+
+
+def gen_self_signed(tmp_dir):
+    cert = os.path.join(tmp_dir, "pg_cert.pem")
+    key = os.path.join(tmp_dir, "pg_key.pem")
+    subprocess.run(
+        [
+            "openssl", "req", "-x509", "-newkey", "rsa:2048",
+            "-keyout", key, "-out", cert, "-days", "1", "-nodes",
+            "-subj", "/CN=localhost",
+            "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return cert, key
 
 
 def recv_exact(conn, n):
@@ -94,15 +112,27 @@ class MiniPostgres:
         send_msg(conn, b"R", struct.pack("!I", 0))
         return True
 
-    def handle(self, conn):
+    def handle(self, conn, tls_ctx=None):
         try:
-            # StartupMessage
+            # Optional SSLRequest (len=8, code=80877103) followed by StartupMessage
             lb = recv_exact(conn, 4)
             if not lb:
                 return
             slen = struct.unpack("!I", lb)[0]
             sbody = recv_exact(conn, slen - 4)
             proto = struct.unpack("!I", sbody[:4])[0]
+            if slen == 8 and proto == 80877103:
+                if tls_ctx is None:
+                    conn.sendall(b"N")
+                    return
+                conn.sendall(b"S")
+                conn = tls_ctx.wrap_socket(conn, server_side=True)
+                lb = recv_exact(conn, 4)
+                if not lb:
+                    return
+                slen = struct.unpack("!I", lb)[0]
+                sbody = recv_exact(conn, slen - 4)
+                proto = struct.unpack("!I", sbody[:4])[0]
             assert proto == 196608
             kvs = sbody[4:].split(b"\x00")
             params = {kvs[i].decode(): kvs[i + 1].decode() for i in range(0, len(kvs) - 2, 2) if kvs[i]}
@@ -212,13 +242,16 @@ class MiniPostgres:
                         send_msg(conn, b"C", b"OK\x00")
                 elif tag == b"S":
                     send_msg(conn, b"Z", b"I")
-        except (OSError, EOFError):
+        except (OSError, EOFError, ssl.SSLError):
             pass
         finally:
-            conn.close()
+            try:
+                conn.close()
+            except OSError:
+                pass
 
 
-def serve_loop(sock, pg):
+def serve_loop(sock, pg, tls_ctx=None):
     sock.settimeout(0.2)
     while not pg.stop_flag:
         try:
@@ -227,13 +260,13 @@ def serve_loop(sock, pg):
             continue
         except OSError:
             break
-        threading.Thread(target=pg.handle, args=(conn,), daemon=True).start()
+        threading.Thread(target=pg.handle, args=(conn, tls_ctx), daemon=True).start()
 
 
 def main():
     binary = sys.argv[1] if len(sys.argv) > 1 else "./test/test_pg"
     label = sys.argv[2] if len(sys.argv) > 2 else "Release"
-    print(f"=== Running Postgres Wire v3 + SCRAM-SHA-256 Suite [{label}] ({binary}) ===")
+    print(f"=== Running Postgres Wire v3 + SCRAM-SHA-256 + TLS Suite [{label}] ({binary}) ===")
 
     pg = MiniPostgres()
     tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -242,19 +275,35 @@ def main():
     port = tcp.getsockname()[1]
     tcp.listen(16)
 
+    tls_tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    tls_tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    tls_tcp.bind(("127.0.0.1", 0))
+    tls_port = tls_tcp.getsockname()[1]
+    tls_tcp.listen(16)
+
     tmp_dir = tempfile.mkdtemp(prefix="honk_pg_")
+    cert_pem, key_pem = gen_self_signed(tmp_dir)
+    tls_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    tls_ctx.load_cert_chain(cert_pem, key_pem)
+
     unix_path = os.path.join(tmp_dir, "pg.sock")
     usock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     usock.bind(unix_path)
     usock.listen(16)
 
-    t1 = threading.Thread(target=serve_loop, args=(tcp, pg), daemon=True)
-    t2 = threading.Thread(target=serve_loop, args=(usock, pg), daemon=True)
+    t1 = threading.Thread(target=serve_loop, args=(tcp, pg, None), daemon=True)
+    t2 = threading.Thread(target=serve_loop, args=(usock, pg, None), daemon=True)
+    t3 = threading.Thread(target=serve_loop, args=(tls_tcp, pg, tls_ctx), daemon=True)
     t1.start()
     t2.start()
+    t3.start()
 
     try:
-        r = subprocess.run([binary, str(port), unix_path], capture_output=True, text=True, timeout=30)
+        r = subprocess.run(
+            [binary, str(port), unix_path, str(tls_port), cert_pem],
+            capture_output=True, text=True, timeout=30,
+        )
         if r.returncode != 0:
             print(r.stdout)
             print(r.stderr, file=sys.stderr)
@@ -265,15 +314,13 @@ def main():
     finally:
         pg.stop_flag = True
         tcp.close()
+        tls_tcp.close()
         usock.close()
         t1.join(timeout=2)
         t2.join(timeout=2)
-        try:
-            os.unlink(unix_path)
-            os.rmdir(tmp_dir)
-        except OSError:
-            pass
-    print(f"=== POSTGRES WIRE V3 SUITE PASSED [{label}] ===\n")
+        t3.join(timeout=2)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    print(f"=== POSTGRES WIRE V3 + TLS SUITE PASSED [{label}] ===\n")
 
 
 if __name__ == "__main__":

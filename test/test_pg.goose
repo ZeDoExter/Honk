@@ -1,5 +1,5 @@
-// test/test_pg.goose -- exercises opt-in `postgres/` Wire v3.0 + SCRAM-SHA-256 client.
-// Usage: ./test_pg <tcp_port> <unix_sock_path>
+// test/test_pg.goose -- exercises opt-in `postgres/` Wire v3.0 + SCRAM-SHA-256 + TLS client.
+// Usage: ./test_pg <tcp_port> <unix_sock_path> <tls_port> <ca_pem>
 
 import std;
 import os;
@@ -8,11 +8,15 @@ import honk_pg from "../postgres";
 
 fn main() {
     let a = args();
-    assert(a.len >= 3);
+    assert(a.len >= 5);
     let port_i, ok_p = parse_int(a[1]);
     assert(ok_p);
     let port = port_i as! i32;
     let unix_path = a[2];
+    let tls_port_i, ok_tp = parse_int(a[3]);
+    assert(ok_tp);
+    let tls_port = tls_port_i as! i32;
+    let ca_pem = a[4];
 
     // 1. SCRAM-SHA-256 authentication over TCP (wrong password must fail cleanly)
     var bad_pg, bad_ok = honk_pg::pg_connect("127.0.0.1", port, "ada", "wrong-pw", "appdb", 2000);
@@ -67,5 +71,40 @@ fn main() {
     assert(upg.pg_exec("SELECT 1"));
     upg.pg_close();
 
-    print("ALL POSTGRES WIRE V3 + SCRAM-SHA-256 TESTS PASSED");
+    // 7. Cloud DB TLS: SSLRequest ('S') + TLS 1.2/1.3 + SCRAM-SHA-256 + verify-full (IP & DNS SNI)
+    var tpg, tok = honk_pg::pg_connect_tls("127.0.0.1", tls_port, "ada", "s3cr3t-pg!", "appdb", ca_pem, 3000);
+    assert(tok);
+    let tj, tjok = tpg.pg_query_json("SELECT * FROM items", out);
+    assert(tjok && tj == "[{\"id\":1,\"title\":\"Ada\",\"done\":true,\"score\":9.5,\"meta\":{\"k\":1},\"note\":null},{\"id\":2,\"title\":\"Bob \\\"B\\\"\",\"done\":false,\"score\":0.25,\"meta\":[1,2],\"note\":\"ok\"}]");
+    assert(tpg.pg_exec("SELECT 1"));
+    tpg.pg_close();
+
+    // DNS SNI verification (`localhost`)
+    var tpg_dns, tdns_ok = honk_pg::pg_connect_tls("localhost", tls_port, "ada", "s3cr3t-pg!", "appdb", ca_pem, 3000);
+    assert(tdns_ok);
+    assert(tpg_dns.pg_exec("SELECT 1"));
+    tpg_dns.pg_close();
+
+    // sslmode="require" encrypts without CA verify
+    var rpg, rok = honk_pg::pg_connect("127.0.0.1", tls_port, "ada", "s3cr3t-pg!", "appdb", 3000, "require");
+    assert(rok);
+    assert(rpg.pg_exec("SELECT 1"));
+    rpg.pg_close();
+
+    // Fail-closed: verify-full against untrusted self-signed cert (default system CA) MUST fail
+    var bad_ca, bad_ca_ok = honk_pg::pg_connect_tls("127.0.0.1", tls_port, "ada", "s3cr3t-pg!", "appdb", "", 3000);
+    assert(!bad_ca_ok && bad_ca.pg_last_error() == "tls certificate verification failed");
+    bad_ca.pg_close();
+
+    // Fail-closed: server rejects SSLRequest with 'N'
+    var no_ssl, no_ssl_ok = honk_pg::pg_connect_tls("127.0.0.1", port, "ada", "s3cr3t-pg!", "appdb", ca_pem, 3000);
+    assert(!no_ssl_ok && no_ssl.pg_last_error() == "server does not support tls");
+    no_ssl.pg_close();
+
+    // Fail-closed: invalid sslmode
+    var bad_m, bad_m_ok = honk_pg::pg_connect("127.0.0.1", port, "ada", "s3cr3t-pg!", "appdb", 2000, "bogus");
+    assert(!bad_m_ok);
+    bad_m.pg_close();
+
+    print("ALL POSTGRES WIRE V3 + SCRAM-SHA-256 + TLS TESTS PASSED");
 }

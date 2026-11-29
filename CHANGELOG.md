@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.1.2 — Cloud DB TLS (`postgres/` `SSLRequest` + `redis/` TLS)
+
+- **PostgreSQL TLS (`postgres/honk_pg.goose`)**: sends standard `SSLRequest`
+  (`80877103`), upgrades to TLS 1.2/1.3 on `'S'`, and runs `StartupMessage`,
+  `SCRAM-SHA-256`, and Extended Queries inside the encrypted tunnel. Supports
+  `sslmode` (`"disable"`, `"require"`, `"verify-full"`), optional custom
+  `ca_file`, and `pg_connect_tls(...)` shorthand (`verify-full` default) for
+  managed cloud Postgres (Supabase, Neon, AWS RDS).
+- **Redis TLS (`redis/honk_redis.goose`)**: supports `"rediss://host"` in
+  `redis_connect(...)` and explicit `redis_connect_tls(host, port, ca_file,
+  timeout_ms, verify)` with strict CA + hostname/IP SAN verification for
+  managed cloud Redis (Upstash, ElastiCache, Redis Cloud).
+- Reuses `v1.1.1`'s lazy `dlopen("libssl.so.3")` client TLS shim (`0` bytes
+  linked into non-client binaries, `0` ASan/UBSan/LSan findings).
+
 ## v1.1.1 — Shared Client TLS + Outbound HTTPS (`http/`)
 
 - **Shared Client TLS 1.2/1.3 (`src/shim/honk_sock_shim.c`)**: lazy runtime

@@ -20,6 +20,10 @@ extern fn hsock_connect_unix(path: const u8[:], timeout_ms: i32) -> i32;
 extern fn hsock_send_all(fd: i32, data: const u8[:], timeout_ms: i32) -> i64;
 extern fn hsock_recv_some(fd: i32, out: u8[>..]&, max_bytes: i64, timeout_ms: i32) -> i64;
 extern fn hsock_close(fd: i32) -> i32;
+extern fn hsock_tls_upgrade(fd: i32, host: const u8[:], ca_file: const u8[:], verify_mode: i32, timeout_ms: i32) -> i64;
+extern fn hsock_tls_send_all(handle: i64, data: const u8[:], timeout_ms: i32) -> i64;
+extern fn hsock_tls_recv_some(handle: i64, out: u8[>..]&, max_bytes: i64, timeout_ms: i32) -> i64;
+extern fn hsock_tls_close(handle: i64) -> i32;
 
 const REDIS_MAX_BULK: i64 = 16777216; // 16 MiB cap on a single bulk reply
 const REDIS_MAX_ARRAY: i64 = 65536;   // cap on array element count
@@ -38,16 +42,40 @@ const RESP_ARRAY: i64 = 6;  // *n
 // or split-packet RESP replies never lose bytes between calls.
 struct Redis {
     fd: i32,
+    tls: i64,
     timeout_ms: i32,
     rx: u8[4096],
     rx_pos: i64,
     rx_len: i64,
 }
 
-// Connect to Redis over TCP (`"127.0.0.1"`, 6379) or Unix socket
-// (`"unix:/var/run/redis/redis.sock"`, 0).
-fn redis_connect(host: const u8[:], port: i32 = 6379, timeout_ms: i32 = 3000) -> Redis, bool {
-    var r = Redis { fd: -1, timeout_ms: timeout_ms, rx: [0; 4096], rx_pos: 0, rx_len: 0 };
+// Connect to Redis over TLS 1.2/1.3 (accepts `"upstash.io"` or `"rediss://upstash.io"`).
+// `verify == true` (default) enforces strict CA + hostname/IP SAN verification.
+fn redis_connect_tls(host: const u8[:], port: i32 = 6379, ca_file: const u8[:] = "",
+                     timeout_ms: i32 = 3000, verify: bool = true) -> Redis, bool {
+    var r = Redis { fd: -1, tls: 0, timeout_ms: timeout_ms, rx: [0; 4096], rx_pos: 0, rx_len: 0 };
+    let h = if host.len > 9 && host[..9] == "rediss://" { host[9..] } else { host };
+    if h.len == 0 || (h.len > 5 && h[..5] == "unix:") { return r, false; }
+    r.fd = hsock_connect_tcp(h, port, timeout_ms);
+    if r.fd < 0 { return r, false; }
+    let vmode: i32 = if verify { 1 } else { 0 };
+    r.tls = hsock_tls_upgrade(r.fd, h, ca_file, vmode, timeout_ms);
+    if r.tls == 0 {
+        hsock_close(r.fd);
+        r.fd = -1;
+        return r, false;
+    }
+    return r, true;
+}
+
+// Connect to Redis over TCP (`"127.0.0.1"`, 6379), TLS (`"rediss://host"`, 6379),
+// or Unix socket (`"unix:/var/run/redis/redis.sock"`, 0).
+fn redis_connect(host: const u8[:], port: i32 = 6379, timeout_ms: i32 = 3000,
+                 ca_file: const u8[:] = "") -> Redis, bool {
+    if host.len > 9 && host[..9] == "rediss://" {
+        return redis_connect_tls(host[9..], port, ca_file, timeout_ms, true);
+    }
+    var r = Redis { fd: -1, tls: 0, timeout_ms: timeout_ms, rx: [0; 4096], rx_pos: 0, rx_len: 0 };
     if host.len > 5 && host[..5] == "unix:" {
         r.fd = hsock_connect_unix(host[5..], timeout_ms);
     } else {
@@ -57,6 +85,10 @@ fn redis_connect(host: const u8[:], port: i32 = 6379, timeout_ms: i32 = 3000) ->
 }
 
 fn redis_close(r: Redis&) {
+    if r.tls != 0 {
+        hsock_tls_close(r.tls);
+        r.tls = 0;
+    }
     if r.fd >= 0 {
         hsock_close(r.fd);
         r.fd = -1;
@@ -72,7 +104,11 @@ fn rx_fill(r: Redis&, timeout_ms: i32) -> i64 {
     r.rx_pos = 0;
     r.rx_len = 0;
     var tmp: u8[>..] = [];
-    let n = hsock_recv_some(r.fd, tmp, 4096, timeout_ms);
+    let n = if r.tls != 0 {
+        hsock_tls_recv_some(r.tls, tmp, 4096, timeout_ms)
+    } else {
+        hsock_recv_some(r.fd, tmp, 4096, timeout_ms)
+    };
     if n <= 0 { return if n == -2 { RESP_TIMEOUT } else { RESP_ERR_IO }; }
     for i in n { r.rx[i] = tmp[i]; }
     r.rx_len = n;
@@ -242,7 +278,12 @@ fn resp_skip(r: Redis&, timeout_ms: i32) -> bool {
 
 // Send a pre-encoded RESP2 command buffer and read one reply into `out`.
 fn raw_cmd(r: Redis&, wire: const u8[:], out: u8[>..]&) -> RespReply {
-    if hsock_send_all(r.fd, wire, r.timeout_ms) != wire.len {
+    let sent = if r.tls != 0 {
+        hsock_tls_send_all(r.tls, wire, r.timeout_ms)
+    } else {
+        hsock_send_all(r.fd, wire, r.timeout_ms)
+    };
+    if sent != wire.len {
         return RespReply { kind: RESP_ERR_IO, int_val: 0, off: 0, len: 0 };
     }
     return resp_read_one(r, out, r.timeout_ms);
