@@ -8,6 +8,7 @@ import os;
 import honk from "..";
 import honk.src.honk_ws.honk_ws;
 import honk.src.honk_openapi.honk_openapi;
+import honk.src.honk_html.honk_html;
 import honk_gzip from "../gzip";
 
 fn dsl_routes(app: honk::Ctx&) {
@@ -193,6 +194,52 @@ fn dsl_routes(app: honk::Ctx&) {
         for _ in 40 {
             b.append("<p>0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF</p>");
         }
+        app.html_gz(200, b[..]);
+    };
+
+    // Opt-in streaming HTML builder: full page, custom status, and render_html + html_gz interop.
+    app.get("/html/page") {
+        let title, ok_t = app.query_decoded("t");
+        let url, ok_u = app.query_decoded("u");
+        let t_val = if ok_t { title } else { "Honk" };
+        let u_val = if ok_u { url } else { "/home" };
+        app.html() { h =>
+            h.doctype();
+            h.tag("html") {
+                h.tag("body") {
+                    h.tag("h1", t_val);
+                    h.tag("a") {
+                        h.attr_url("href", u_val);
+                        h.text("link");
+                    };
+                    h.void("input") {
+                        h.attr("type", "checkbox");
+                        h.flag("checked", true);
+                        h.flag("disabled", false);
+                    };
+                    h.comment("--> x");
+                };
+            };
+        };
+    };
+    app.get("/html/err") {
+        app.html(422) { h =>
+            h.tag("p", "invalid <x>");
+        };
+    };
+    app.get("/html/gz") {
+        var b: u8[>..] = [];
+        honk::render_html(b) { h =>
+            h.tag("ul") {
+                for i in 40 {
+                    h.tag("li") {
+                        h.attr("data-i", i);
+                        h.text("item-0123456789ABCDEF-");
+                        h.text(i);
+                    };
+                }
+            };
+        };
         app.html_gz(200, b[..]);
     };
 

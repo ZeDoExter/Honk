@@ -469,6 +469,38 @@ def test_gzip(port):
     print("  [PASS] test_gzip")
 
 
+def test_html_builder(port):
+    code, hdrs, body = req(port, "GET", "/html/page?t=%3Cscript%3E%26%22&u=javascript%3Aalert(1)")
+    assert code == 200 and hdrs.get(b"content-type") == b"text/html; charset=utf-8", (code, hdrs)
+    want = (
+        b"<!DOCTYPE html><html><body>"
+        b"<h1>&lt;script&gt;&amp;&quot;</h1>"
+        b"<a href=\"#\">link</a>"
+        b"<input type=\"checkbox\" checked>"
+        b"<!-- - -> x-->"
+        b"</body></html>"
+    )
+    assert body == want, (body, want)
+
+    code, hdrs, body = req(port, "GET", "/html/page?t=Hi&u=https%3A%2F%2Fexample.com%2F%3Fa%3D1%26b%3D2")
+    assert code == 200 and b'href="https://example.com/?a=1&amp;b=2"' in body, body
+
+    code, hdrs, body = req(port, "GET", "/html/err")
+    assert code == 422 and hdrs.get(b"content-type") == b"text/html; charset=utf-8", (code, hdrs)
+    assert body == b"<p>invalid &lt;x&gt;</p>", body
+
+    # render_html + honk_gzip::html_gz roundtrip
+    s = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+    s.sendall(b"GET /html/gz HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n")
+    f = s.makefile("rb")
+    code, hdrs, body = read_response(f)
+    s.close()
+    assert code == 200 and hdrs.get(b"content-encoding") == b"gzip", (code, hdrs)
+    raw = zlib.decompress(body, 16 + zlib.MAX_WBITS)
+    assert raw.startswith(b'<ul><li data-i="0">item-0123456789ABCDEF-0</li>') and raw.endswith(b"</ul>"), raw[:80]
+    print("  [PASS] test_html_builder")
+
+
 def test_outbound_drain_on_sigterm(server_bin, port, label):
     err_path = f"/tmp/honkdsl_{label}_drain_stderr.txt"
     with open(err_path, "wb") as err_fh:
@@ -570,6 +602,7 @@ def run_suite(server_bin, port, label):
             test_streaming_sse_chunked_and_forms(port)
             test_websocket_and_openapi(port)
             test_gzip(port)
+            test_html_builder(port)
             # Idle SIGINT: must wake epoll_wait via EINTR immediately and exit 0
             t0 = time.monotonic()
             proc.send_signal(signal.SIGINT)

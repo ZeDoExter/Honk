@@ -1,15 +1,22 @@
 # Honk API Reference
 
 All application-facing modules and functions. Honk ships `honk.goose` +
-`honk.build` at the repository root (with opt-in SQLite in `sqlite/` and
-opt-in unit testing in `src/honk_test/`):
+`honk.build` at the repository root (with opt-in C-backed packages in `sqlite/`
+and `gzip/`, and opt-in pure-Goose submodules under `src/honk_*/`):
 
 ```goose
 import honk from "ZeDoExter/Honk@v1.0.1";   // or relative "../Honk"
 import honk.src.honk_auth.honk_auth;        // opt-in: JWT (HS256) + signed cookies
+import honk.src.honk_pw.honk_pw;            // opt-in: Argon2id / scrypt / PBKDF2 password hashing
 import honk.src.honk_ws.honk_ws;            // opt-in: RFC 6455 WebSockets
 import honk.src.honk_openapi.honk_openapi;  // opt-in: OpenAPI 3.1.0 + Docs UI
+import honk.src.honk_html.honk_html;        // opt-in: XSS-safe streaming HTML builder
 import honk_sqlite from "../Honk/sqlite";   // opt-in: SQLite (-lsqlite3)
+import honk_gzip from "../Honk/gzip";       // opt-in: dynamic gzip (-lz)
+import honk_redis from "../Honk/redis";     // opt-in: Redis RESP2 (TCP/Unix, 0 ext libs)
+import honk_pg from "../Honk/postgres";     // opt-in: PostgreSQL Wire v3 + SCRAM-SHA-256 (0 ext libs)
+import honk_http from "../Honk/http";       // opt-in: outbound HTTP/1.1 client (TCP/Unix, 0 ext libs)
+import honk_tls from "../Honk/tls";         // opt-in: Native TLS 1.2/1.3 HTTPS & WSS (runtime libssl)
 import honk.src.honk_test.honk_test;        // opt-in: in-memory unit tester
 ```
 
@@ -128,5 +135,71 @@ helpers compile away completely so minimal binaries stay `~150 KiB`.
 
 ## WebSockets (`import honk.src.honk_ws.honk_ws;`) & OpenAPI (`import honk.src.honk_openapi.honk_openapi;`)
 
-- **WebSockets (`RFC 6455`, non-blocking)**: `app.ws(route) { msg, ws => … };` (one callback per message; `101` + `426`/`400`/`503` handshake), `ws.send(text)`, `ws.send_bytes(data)`, `ws.send_json() { j => … };`, `ws.ping(payload = "")`, `ws.close(code = 1000)`, `ws.opcode`, `honk::sha1(msg)`, `honk::b64_encode(src, out)`, `honk::ws_accept_key(key, out)`.
+- **WebSockets (`RFC 6455`, non-blocking + cross-worker pub/sub)**: `app.ws(route) { msg, ws => … };` (one callback per message; `101` + `426`/`400`/`503` handshake), `ws.send(text)`, `ws.send_bytes(data)`, `ws.send_json() { j => … };`, `ws.ping(payload = "")`, `ws.close(code = 1000)`, `ws.opcode`, `ws.join(room)` / `ws.leave(room)` / `ws.broadcast(room, text)` / `ws.broadcast_others(room, text)` / `ws.broadcast_bytes(room, data)` / `honk::ws_broadcast(room, text)` / `honk::ws_broadcast_bytes(room, data)` (fans out locally and across all forked `HONK_WORKERS` via non-blocking `AF_UNIX SOCK_DGRAM` mailboxes, auto-unsubscribed on close), `honk::sha1(msg)`, `honk::b64_encode(src, out)`, `honk::ws_accept_key(key, out)`.
 - **OpenAPI `3.1.0` & Docs UI**: `app.openapi(route, title, version) { spec => … };` (`spec.desc`, `spec.server`, `spec.bearer_auth`, `spec.op`, `spec.op_int`, `spec.op_body`, `spec.op_auth`, `spec.op_raw` — auto `:param` → `{param}` conversion and same-path operation merging), `app.docs(route, spec_url, title = "API Reference", cdn_url = "…")` (self-hostable Scalar CDN URL).
+
+## Streaming HTML builder (`import honk.src.honk_html.honk_html;`)
+
+| Signature | Notes |
+|---|---|
+| `app.html() { h => … };` / `app.html(status) { h => … };` | Stream `text/html; charset=utf-8` straight into `app.res` (fragments by default; raw `app.html(status, s)` stays `"text/html"`) |
+| `honk::render_html(out) { h => … };` | Render into any caller `u8[>..]&` (pairs with `honk_gzip::html_gz(app, 200, buf[..])`) |
+| `h.doctype()` | Emit `<!DOCTYPE html>` |
+| `h.tag(name) { … };` / `h.tag(name, text)` | Auto-closing open-tag state (`>` emitted on first child or block exit) + 1-line escaped leaf |
+| `h.void(name) { … };` / `h.void(name)` | Void elements (`<input …>`, `<br>`), no closing tag |
+| `h.attr(name, val)` / `h.flag(name[, cond])` | Escaped string or `i64` attribute / boolean attribute (asserts open tag) |
+| `h.attr_url(name, url)` | Allowlists relative paths + `http`/`https`/`mailto`/`tel` (rejects `javascript:`/`data:`/control chars → `"#"`) then escapes |
+| `h.text(val)` / `h.raw(s)` / `h.comment(s)` | Escaped `const u8[:]`/`i64`/`f64`/`bool`, unescaped hatch, HTML5-safe `--` comment neutralization |
+| `honk::escape_html(out, s)` / `honk::is_safe_url(url)` | Standalone chunked HTML escaper (`& < > " '`) and URL scheme check |
+
+## Password hashing (`import honk.src.honk_pw.honk_pw;`)
+
+| Signature | Notes |
+|---|---|
+| `honk::pw_hash(pw, out) -> phc, bool` / `app.pw_hash(pw)` | Default **Argon2id v1.3** (RFC 9106, OWASP `m=19456` KiB, `t=2`, `p=1`), fresh 16-byte OS CSPRNG salt (`random_bytes`), PHC string |
+| `honk::pw_hash_alg(pw, alg, out)` / `app.pw_hash_alg(pw, alg)` | Select algorithm: `PW_ARGON2ID` (default), `PW_SCRYPT` (`ln=15,r=8,p=1`), `PW_PBKDF2_SHA256` (`i=600000`) |
+| `honk::pw_hash_opts(pw, opts, out)` / `app.pw_hash_opts(pw, opts)` | Custom `PwOpts { alg, m_kib, t_cost, parallelism, scrypt_ln, scrypt_r, iterations }` (`0` = OWASP default) |
+| `honk::pw_verify(pw, encoded) -> bool` | Auto-detects `$argon2id$` / `$scrypt$` / `$pbkdf2-sha256$`, enforces DoS caps, verifies in constant time (`ct_eq`) |
+| `honk::pw_needs_rehash(encoded[, opts]) -> bool` | True if hash uses an older algorithm or weaker params than target `opts` (default Argon2id) |
+| `honk::blake2b` / `argon2id_raw` / `scrypt_raw` / `pbkdf2_sha256_raw` | Pure-Goose RFC 7693 / 9106 / 7914 / 8018 primitives |
+
+## Redis (`redis/honk_redis`, RESP2 over TCP/Unix, zero external libs)
+
+| Signature | Notes |
+|---|---|
+| `honk_redis::redis_connect(host, port = 6379, timeout_ms = 3000) -> Redis, bool` | TCP or `"unix:/path.sock"` (open 1 per worker after `honk::workers()`) |
+| `r.ping()`, `r.auth(pw)`, `r.auth_user(u, pw)`, `r.select_db(db)`, `r.redis_close()` | Connection lifecycle + Redis 6+ ACL auth |
+| `r.get(k, out)`, `r.set(k, v, ex_sec = 0)`, `r.set_nx(k, v, ex_sec = 0)`, `r.del(k)`, `r.exists(k)`, `r.expire(k, s)`, `r.ttl(k)` | Binary-safe KV, TTL, atomic `SET NX` locks |
+| `r.incr(k)`, `r.incr_by(k, d)`, `r.hset(k, f, v)`, `r.hget(k, f, out)`, `r.lpush`/`rpush`/`lpop` | Counters, hashes, lists |
+| `r.publish(ch, msg)`, `r.subscribe(ch)`, `r.unsubscribe(ch)`, `r.next_message(ch_out, msg_out, timeout_ms = 1000)` | Pub/Sub (`1` msg, `0` timeout, `-1` err) |
+| `r.raw_cmd(wire, out)` / `resp_start` / `resp_arg` / `resp_arg_int` | Escape hatch for any Redis command |
+
+## PostgreSQL (`postgres/honk_pg`, Wire v3.0 + SCRAM-SHA-256, zero `libpq`)
+
+| Signature | Notes |
+|---|---|
+| `honk_pg::pg_connect(host, port, user, pw, db, timeout_ms = 5000) -> Pg, bool` | TCP or `"unix:/path.sock"`; supports Trust, Cleartext, and RFC 7677 `SCRAM-SHA-256` (constant-time server signature check) |
+| `pg.pg_close()` / `pg.pg_last_error()` | Sends clean `'X'` Terminate + closes fd / last backend error message |
+| `honk_pg::pg_params(buf)` + `p.add(str \| i64 \| bool)` / `p.add_null()` | Parameter collector (`$1..$32`, zero SQL injection) |
+| `pg.pg_exec(sql)` / `pg.pg_exec_params(sql, p)` | Parameterized DDL/DML via Extended Query Protocol (`Parse`/`Bind`/`Execute`/`Sync`) |
+| `pg.pg_query_json(sql, out)` / `pg.pg_query_json_params(sql, p, out)` / `pg.pg_query_one_json(sql, p, out)` | Typed OID JSON streaming (`bool`, `int2/4/8`, `float4/8`, `json/jsonb`, `NULL`, escaped text) |
+| `app.pg_json(pg, sql)` / `app.pg_json_params(pg, sql, p)` / `app.pg_json_one(pg, sql, p)` | Direct `200`/`404`/`500` JSON staging on `honk::Ctx&` |
+
+## Outbound HTTP/1.1 client (`http/honk_http`, TCP & Unix, zero external libs)
+
+| Signature | Notes |
+|---|---|
+| `honk_http::http_get(url, out, extra_hdrs = "", timeout_ms = 5000) -> HttpResp, bool` | `GET` with Content-Length, `Transfer-Encoding: chunked`, EOF bodies, and redirect following (`max_redirects = 5`) |
+| `http_post` / `http_post_json` / `http_put` / `http_patch` / `http_delete` / `http_head` | Standard HTTP/1.1 methods (`POST` JSON sets `application/json`; `HEAD`/`204`/`304` zero-body) |
+| `http_request(method, url, body, ctype, out, extra_hdrs?, timeout_ms?, max_redirects?)` | Full control; strips `Authorization`/`Cookie` on cross-host redirects; rejects `https://` and CRLF smuggling |
+| `http_unix(sock_path, method, target, body, ctype, out, extra_hdrs?, timeout_ms?)` | HTTP/1.1 over Unix domain socket (Docker daemon / local sidecar proxies) |
+| `resp.status`, `resp.body(out)`, `resp.header(out, name) -> val, bool`, `resp.error()` | Inspect status, body slice, case-insensitive headers, and error message |
+
+## Native TLS (`tls/honk_tls`, HTTPS/1.1 & WSS via runtime `libssl.so.3`)
+
+| Signature | Notes |
+|---|---|
+| `honk_tls::listen_tls(port, cert_pem, key_pem) { app => … };` | HTTPS/1.1 + WSS server (TLS 1.2/1.3 min; 1 worker or `$HONK_WORKERS`; forks before OpenSSL init) |
+| `honk_tls::listen_tls_workers(port, n, cert_pem, key_pem) { app => … };` | Explicit multi-worker HTTPS/1.1 + WSS (`0` = auto CPUs, `1..64`) |
+| `honk_tls::listen_tls_at(bind_spec, port, cert_pem, key_pem) { app => … };` | Explicit bind (`"127.0.0.1"`, `"::"`, `"v6only:::"`) + HTTPS/1.1 |
+| `honk_tls::tls_init(cert_pem, key_pem) -> bool` | Low-level per-worker TLS hook attach (call after `fork()` / `workers()`, before `serve()`) |

@@ -2,7 +2,7 @@
 
 This page is for **framework contributors** (the `src/honk_*` packages, the C
 shim, and the test/bench harness). Application developers: you will never need
-any of this — see [`QUICKSTART.md`](QUICKSTART.md) instead.
+any of this — see [`docs/QUICKSTART.md`](docs/QUICKSTART.md) instead.
 
 ## Architecture invariants (do not break)
 
@@ -19,8 +19,9 @@ any of this — see [`QUICKSTART.md`](QUICKSTART.md) instead.
 3. **Candidate (iii) buffers.** Fast path = `recv()` straight into the turn's
    `rx_buf` top; only unparsed tails spill to lazy per-connection C buffers;
    only unsent bytes queue in `pending_tx`. Caps: 4096 conns/worker, 8 KiB
-   headers (431), 1 MiB bodies (413), 1 MiB pending-tx, no chunked requests
-   (501). Any proposal needing a shim/buffer change must present options
+   headers (431), 1 MiB bodies (413), 1 MiB pending-tx, inbound `chunked`
+   decoded in-place (non-chunked `Transfer-Encoding` returns 501, `CL+TE`
+   returns 400). Any proposal needing a shim/buffer change must present options
    **before** touching `src/shim/`.
 4. **Borrow §9.2 shapes the JSON API.** `read_string` views root at the
    caller's `r.text`: readers stay caller-owned, results accumulate in struct
@@ -36,12 +37,21 @@ any of this — see [`QUICKSTART.md`](QUICKSTART.md) instead.
 
 ## Package layout
 
+- `honk.goose` + `honk.build` — root package barrel & C shim sidecar.
 - `src/honk_net/` — transport externs + `RawReq` (Goose side of the shim).
-- `src/honk_ctx/` — `Ctx`, request views, staging helpers, `emit`.
-- `src/honk_json/` — demo typed bindings + serializers (apps copy the pattern).
-- `src/honk_router/` — demo dispatch (middleware + routes for `src/server.goose`).
-- `src/honk_serve/` — `honk::` runner (`listen`, `serve`, `request` blocks).
-- `src/shim/` — `honk_shim.c`, `honk_rref.h`, vendored `picohttpparser.*`.
+- `src/honk_ctx/` — `Ctx`, request views, forms/multipart, staging helpers, `emit`.
+- `src/honk_serve/` — `honk::` runner (`listen`, `serve`, `request` blocks, non-blocking WS pump).
+- `src/honk_app/` — concise App DSL (pattern routing, `group`, lifecycle guards, `JWriter`/`JArray`, validators, `stream`/`sse`).
+- `src/honk_static/` — kernel `sendfile`, `ETag`/`304`, `Range`/`206`/`416`, `If-Modified-Since`, precompressed `.br`/`.gz`, `embed`.
+- `src/honk_auth/` — opt-in pure-Goose SHA-256, HMAC-SHA256, `HS256` JWT, signed cookies.
+- `src/honk_pw/` — opt-in pure-Goose password hashing (Argon2id v1.3 default, scrypt, PBKDF2-SHA256, PHC format).
+- `src/honk_ws/` — opt-in RFC 6455 non-blocking WebSocket dispatch.
+- `src/honk_openapi/` — opt-in OpenAPI `3.1.0` generator + Scalar Docs UI.
+- `src/honk_html/` — opt-in XSS-safe streaming HTML builder (`Html`, `escape_html`, `is_safe_url`).
+- `src/honk_test/` — opt-in zero-socket in-memory unit test harness (`honk::tester()`).
+- `src/honk_json/` & `src/honk_router/` — benchmark/demo typed bindings & dispatch (`src/server.goose`).
+- `src/shim/` — `honk_shim.c`, `honk_rref.h`, `honk_sqlite_shim.c`, `honk_gzip_shim.c`, `honk_sock_shim.c`, `honk_tls_shim.c`, vendored `picohttpparser.*`.
+- `sqlite/`, `gzip/`, `redis/`, `postgres/`, `http/`, `tls/` — opt-in sibling packages (zero bytes unless imported).
 - `src/server_minimal.goose` — transport-only demo (transport suite target).
 - `src/server.goose` — full demo + bench mode (`argv[5]=1`) for shootouts.
 
@@ -53,8 +63,8 @@ them bare (`import honk_net;`).
 ## Verification (run all of it)
 
 ```sh
-./honk test     # builds everything; 900k turns; transport + framework + web
-                # suites on Release AND ASan+UBSan+LSan (must exit 0, 0 findings)
+./honk test     # builds everything; 900k turns; unit + transport + framework + web
+                # + app-dsl + net + fullstack suites on Release AND ASan+UBSan+LSan
 ```
 
 Manual equivalents (what CI runs):
@@ -71,7 +81,7 @@ python3 test/test_framework.py ./src/server 18210 Release
 python3 test/test_framework.py ./src/server_asan 18310 ASan
 python3 test/test_web.py ./test/helpers_app 18420 Release
 python3 test/test_web.py ./test/helpers_app_asan 18421 ASan
-python3 bench/check_regression.py    # no-perf-regression gate vs Bare-C
+python3 test/test_cli.py
 ```
 
 ASan binaries must exit `0` via `honk_worker_shutdown()` (route-triggered
@@ -89,8 +99,7 @@ stderr. Never commit `/tmp` artifacts; `build/` is gitignored scratch.
 - [ ] User-facing change? Update `README.md` + `docs/API.md` (+ `GUIDE.md` recipe).
 - [ ] Bench-affecting change? Note WSL2-indicative numbers + rerun command.
 
-## Reports & decisions (history, keep navigable)
+## Decisions (keep navigable)
 
-`docs/DECISIONS.md` (D-001…), `docs/goose-issues.md`,
-`docs/history/{phase0-report,step1a-spike-report,step1b-report,phase2-report,phase3-report,phase5-report}.md`.
+`docs/DECISIONS.md` (D-001…), `docs/goose-issues.md`.
 When renaming files, sweep every reference (docs + code + `.build` + CI).

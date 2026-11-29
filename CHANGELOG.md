@@ -1,5 +1,70 @@
 # Changelog
 
+## Unreleased
+
+- **Opt-in Native TLS 1.2/1.3 (`tls/`, HTTPS/1.1 & WSS)**:
+  `honk_tls::listen_tls`, `listen_tls_workers`, `listen_tls_at`, and `tls_init`
+  load system `libssl.so.3` (fallback `1.1`) at runtime via `dlopen` (zero
+  compile-time `libssl-dev` dependency, `0` bytes in plain-HTTP binaries).
+  Supports keep-alive, multi-record TLS bodies, `static_dir` (`pread` +
+  `SSL_write`), `wss://` WebSockets, and fork-safe multi-worker `SSL_CTX`
+  isolation (verified TLSv1.3 in Release + ASan+UBSan+LSan).
+- **Zero-dep cross-worker WebSocket Pub/Sub (`honk_ws` + `honk_shim.c`)**:
+  `ws.join(room)`, `ws.leave(room)`, `ws.broadcast(room, text)`,
+  `ws.broadcast_others(room, text)`, `ws.broadcast_bytes(room, data)`, and
+  `honk::ws_broadcast(room, text)` (callable from HTTP routes too) fan out
+  across all forked `HONK_WORKERS` processes via pre-fork non-blocking
+  `AF_UNIX SOCK_DGRAM` mailboxes woken by `epoll_wait` (`0` idle RAM when
+  unused, auto-unsubscribed on disconnect, verified across Worker 0 ↔ Worker 1
+  in Release + ASan+UBSan+LSan).
+- **Opt-in zero-external-lib outbound HTTP/1.1 client (`http/`)**: TCP and
+  Unix-socket HTTP/1.1 (`http_get`, `http_post`, `http_post_json`, `http_put`,
+  `http_patch`, `http_delete`, `http_head`, `http_request`, `http_unix`) over
+  `honk_sock_shim.c` with `Content-Length`, `Transfer-Encoding: chunked`,
+  EOF-delimited bodies, redirect following with cross-host `Authorization`/
+  `Cookie` stripping, CRLF smuggling checks, and fail-closed `https://` guard
+  (`0` bytes unless imported).
+- **CLI fixes & repo slimming**:
+  - `honk.py` now validates `goose --version` (`goose v... (runtime ...)`) so
+    unrelated `goose` binaries on `$PATH` (such as Block's AI CLI or DB
+    migrators) are never invoked instead of `./honk setup`.
+  - Fixed `./honk dev` hanging on `Ctrl-C`: fails fast if Goose isn't built,
+    prunes `.git`/`node_modules`/`dist`/`build`/`goose_repo` in `watch_mtimes`,
+    and terminates child process groups cleanly with a short timeout + instant
+    second-`Ctrl-C` kill. Covered by new `test/test_cli.py` gate in `./honk test`.
+  - Slimmed repository clones by removing 69 non-essential files (`bench/`,
+    `src/spike/`, `docs/history/`, legacy manual test scripts; preserved in git
+    history at `v1.0.1`).
+- **Opt-in zero-external-lib Redis (`redis/`) & PostgreSQL (`postgres/`) clients**:
+  backed by a minimal POSIX libc socket shim (`src/shim/honk_sock_shim.c`, `0`
+  extra `-l` libs, `0` bytes unless imported). `redis/` implements buffered
+  RESP2 over TCP/Unix (`GET`/`SET`/`EX`/`NX`, `AUTH`/ACL, `INCR`, hashes, lists,
+  `PUBLISH`/`SUBSCRIBE`/`next_message`, `raw_cmd`). `postgres/` implements
+  PostgreSQL Wire v3.0 over TCP/Unix with RFC 7677 `SCRAM-SHA-256` auth,
+  parameterized Extended Query Protocol (`$1..$32`), and OID-aware JSON
+  streaming (`app.pg_json`, `pg_json_params`, `pg_json_one`).
+- **Opt-in pure-Goose password hashing (`src/honk_pw/honk_pw.goose`)**:
+  selectable KDF via `PwOpts` / `pw_hash_alg` — **Argon2id v1.3** (RFC 9106,
+  default OWASP `m=19456` KiB, `t=2`, `p=1`), **scrypt** (RFC 7914,
+  `ln=15, r=8, p=1`), and **PBKDF2-HMAC-SHA256** (RFC 8018, `i=600000`) — with
+  OS CSPRNG salts, standard PHC strings, DoS-capped auto-detecting constant-time
+  `pw_verify`, and `pw_needs_rehash` migration support (`0` C deps, `0` bytes
+  unless imported).
+- **Opt-in XSS-safe streaming HTML builder (`src/honk_html/honk_html.goose`)**:
+  pure-Goose `Html` writer (`app.html() { h => … }`, `app.html(status) { … }`
+  emitting `text/html; charset=utf-8`, `honk::render_html(out) { … }`),
+  auto-closing open-tag state (`h.tag`, `h.void`, `h.attr`, `h.flag`, `h.text`,
+  `h.raw`, `h.doctype`, HTML5-safe `h.comment`), chunked `escape_html()`, and
+  allowlist `h.attr_url()` / `is_safe_url()` blocking `javascript:`/`data:` and
+  control-char scheme bypasses (`0` bytes unless imported).
+- **Opt-in dynamic gzip (`gzip/`)**: `app.json_gz`, `app.text_gz`, `app.html_gz`
+  and `wants_gzip(app)` backed by system zlib (`-lz` linked only when imported),
+  honoring `threshold`, `Accept-Encoding` token match, `q=0` refusal, and `Vary`.
+- **SQLite**: `like_escape(s, out)` (safe `LIKE ... ESCAPE '\'` wildcard
+  escaping) and `app.sql_json_text(db, sql, val)` (bound list query).
+- **Build**: `./honk` automatically routes C compiles through `ccache` when
+  available.
+
 ## v1.0.1 — WS Memory Fix, Unix Bind Order, Fresh Benchmarks
 
 - Fixed `+10 MB` RSS regression from v1.0.0's 2 KiB-per-slot WS pool

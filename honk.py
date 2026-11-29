@@ -7,6 +7,7 @@ this file's directory (override with $HONK_ROOT).
 
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -16,12 +17,28 @@ HONK_ROOT = os.path.abspath(os.environ.get(
 IS_WIN = os.name == "nt"
 
 
+def is_goose_compiler(path):
+    """True only for aardappel's Goose compiler (`goose v... (runtime ...)`),
+    rejecting unrelated `goose` CLIs on PATH (e.g. Block's AI agent or DB migrator)."""
+    if not path or not os.path.isfile(path):
+        return False
+    try:
+        r = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=5)
+        out = (r.stdout + " " + r.stderr).strip()
+        return r.returncode == 0 and out.startswith("goose v") and "runtime " in out
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def goose_bin():
     if IS_WIN:
         p = os.path.join(HONK_ROOT, "goose_repo", "build", "Release", "goose.exe")
     else:
         p = os.path.join(HONK_ROOT, "goose_repo", "build-linux", "goose")
-    return p if os.path.isfile(p) else shutil.which("goose")
+    if os.path.isfile(p):
+        return p
+    cand = shutil.which("goose")
+    return cand if is_goose_compiler(cand) else None
 
 
 def run(cmd, cwd=None, capture=False, env=None):
@@ -80,7 +97,11 @@ def cmd_doctor(_args):
     check("python3", bool(shutil.which("python3")), "install Python 3")
     check("gcc/cc", bool(shutil.which("gcc") or shutil.which("cc")), "apt install gcc")
     gb = goose_bin()
-    check("goose compiler", bool(gb), "build goose_repo first (see goose_repo README)")
+    path_goose = shutil.which("goose")
+    hint = "run ./honk setup to clone and build the pinned Goose compiler"
+    if not gb and path_goose:
+        hint = f"found non-compiler 'goose' at {path_goose} (ignored) — run ./honk setup"
+    check("goose compiler", bool(gb), hint)
     if gb:
         r = run([gb, "--version"], capture=True)
         print(f"        {r.stdout.strip() or r.stderr.strip()}")
@@ -93,10 +114,6 @@ def cmd_doctor(_args):
               + ("" if gclean else " — local mods make builds unreproducible"))
         print(f"        cc: {fp['cc'] or 'unknown'}")
         print(f"        honk: {(fp['honk_head'] or 'unknown')[:9]}")
-    wrk = shutil.which("wrk") or os.path.expanduser("~/.local/bin/wrk")
-    has_wrk = os.path.isfile(wrk) if wrk else False
-    print(f"  [{'OK' if has_wrk else 'opt.'}] wrk load generator"
-          + ("" if has_wrk else " — needed only for bench/ (cargo install wrk)"))
     sys_sqlite = os.path.isfile("/usr/include/sqlite3.h")
     usr_sqlite = os.path.isfile(os.path.expanduser("~/.local/sqlite3/usr/include/sqlite3.h"))
     print(f"  [{'OK' if sys_sqlite or usr_sqlite else 'opt.'}] sqlite3 dev files"
@@ -296,6 +313,23 @@ def uses_gzip(goose_file):
         return False
 
 
+def uses_sock(goose_file):
+    try:
+        with open(goose_file) as f:
+            txt = f.read()
+            return "honk_redis" in txt or "honk_pg" in txt or "honk_http" in txt
+    except OSError:
+        return False
+
+
+def uses_tls(goose_file):
+    try:
+        with open(goose_file) as f:
+            return "honk_tls" in f.read()
+    except OSError:
+        return False
+
+
 def cc_env():
     """Compiler env: route C compiles through ccache when installed (same
     compiler/flags, just cached — zero effect on output binaries)."""
@@ -310,7 +344,7 @@ def cc_env():
 def build_app(goose_file, out_bin, asan=False):
     gb = goose_bin()
     if not gb:
-        return False, "goose compiler not found (run ./honk doctor)"
+        return False, "goose compiler not found — run './honk setup' first (or check './honk doctor')"
     env = cc_env()
     if not asan:
         r = run([gb, "build", goose_file, "-o", out_bin], capture=True, env=env)
@@ -334,6 +368,10 @@ def build_app(goose_file, out_bin, asan=False):
     if uses_gzip(goose_file):
         srcs.append(f"{shim}/honk_gzip_shim.c")
         libs.append("-lz")
+    if uses_sock(goose_file):
+        srcs.append(f"{shim}/honk_sock_shim.c")
+    if uses_tls(goose_file):
+        srcs.append(f"{shim}/honk_tls_shim.c")
     # One TU per cc call: ccache cannot cache multi-file compiles, and the
     # shim objects are identical across every ASan target (cache hits).
     objdir = stem + ".asan.d"
@@ -400,14 +438,14 @@ def cmd_build(args):
 
 WATCH_EXTS = (".goose", ".c", ".h", ".sql", ".build")
 COMPILED_EXTS = (".goose", ".c", ".h", ".build")
+WATCH_SKIP_DIRS = {".git", "node_modules", "dist", "build", "goose_repo", "__pycache__"}
 
 
 def watch_mtimes(dirs):
     out = {}
     for app_dir in dirs:
-        for root, _ds, files in os.walk(app_dir):
-            if "node_modules" in root or ".git" in root:
-                continue
+        for root, ds, files in os.walk(app_dir):
+            ds[:] = [d for d in ds if d not in WATCH_SKIP_DIRS]
             for fn in files:
                 if fn.endswith(WATCH_EXTS):
                     p = os.path.join(root, fn)
@@ -420,6 +458,9 @@ def watch_mtimes(dirs):
 
 def cmd_dev(args):
     sys.stdout.reconfigure(line_buffering=True)
+    if not goose_bin():
+        print("error: goose compiler not found — run './honk setup' first", file=sys.stderr)
+        return 1
     rest = list(args)
     extra_watch = []
     while "--watch" in rest:
@@ -440,10 +481,28 @@ def cmd_dev(args):
                               for d in extra_watch]
     print(f"dev {goose_file} (rebuild on save, Ctrl-C to stop)")
     proc = None
+    stopping = False
+
+    def kill_tree(p, sig):
+        if IS_WIN:
+            p.terminate() if sig == signal.SIGTERM else p.kill()
+            return
+        try:
+            os.killpg(p.pid, sig)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            try:
+                p.send_signal(sig)
+            except OSError:
+                pass
 
     def spawn():
         nonlocal proc
-        proc = subprocess.Popen([out] + extra, cwd=app_dir)
+        kw = {"cwd": app_dir}
+        if not IS_WIN:
+            kw["start_new_session"] = True
+        proc = subprocess.Popen([out] + extra, **kw)
         print(f"[dev] up: {out} (pid {proc.pid})")
 
     def start():
@@ -456,19 +515,36 @@ def cmd_dev(args):
 
     def stop():
         nonlocal proc
-        if proc and proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+        p = proc
         proc = None
+        if not p or p.poll() is not None:
+            return
+        kill_tree(p, signal.SIGTERM)
+        try:
+            p.wait(timeout=1.5)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+            kill_tree(p, signal.SIGKILL)
+            try:
+                p.wait(timeout=1.0)
+            except (subprocess.TimeoutExpired, KeyboardInterrupt):
+                pass
 
-    start()
-    known = watch_mtimes(watch_dirs)
+    def on_sig(_signum, _frame):
+        nonlocal stopping
+        if stopping:
+            if proc and proc.poll() is None:
+                kill_tree(proc, signal.SIGKILL)
+            raise SystemExit(130)
+        stopping = True
+        raise KeyboardInterrupt
+
+    prev_int = signal.signal(signal.SIGINT, on_sig)
+    prev_term = signal.signal(signal.SIGTERM, on_sig)
     try:
-        while True:
-            time.sleep(0.3)
+        start()
+        known = watch_mtimes(watch_dirs)
+        while not stopping:
+            time.sleep(0.25)
             if proc and proc.poll() is not None:
                 print(f"[dev] process exited (code {proc.returncode}) — waiting for changes")
                 proc = None
@@ -488,11 +564,14 @@ def cmd_dev(args):
                     else:
                         start()
     except KeyboardInterrupt:
-        print("\n[dev] stopping")
+        print("\n[dev] stopping", flush=True)
     finally:
+        signal.signal(signal.SIGINT, prev_int)
+        signal.signal(signal.SIGTERM, prev_term)
         stop()
         try:
-            os.remove(out)
+            if os.path.exists(out):
+                os.remove(out)
         except OSError:
             pass
     return 0
@@ -539,17 +618,33 @@ def cmd_test(_args):
         build("src/server.goose", "src/server"),
         build("test/test_stack_discipline.goose", "test/test_stack_discipline"),
         build("test/test_unit_app.goose", "test/test_unit_app"),
+        build("test/test_unit_extras.goose", "test/test_unit_extras"),
+        build("test/test_redis.goose", "test/test_redis"),
+        build("test/test_pg.goose", "test/test_pg"),
+        build("test/test_http.goose", "test/test_http"),
         build("test/helpers_app.goose", "test/helpers_app"),
         build("test/app_dsl.goose", "test/app_dsl"),
         build("test/app_net.goose", "test/app_net"),
+        build("test/app_ws_pubsub.goose", "test/app_ws_pubsub"),
+        build("test/app_tls.goose", "test/app_tls"),
         build("test/app_fullstack.goose", "test/app_fullstack"),
         build("examples/quickstart/app.goose", "examples/quickstart/app"),
         build("examples/fullstack_todo/app.goose", "examples/fullstack_todo/app"),
     ])
+    gate("cli regression suite (goose_bin, new, build, dev Ctrl-C)",
+         lambda: suite(["python3", "test/test_cli.py"]))
     gate("stack discipline 900k turns",
          lambda: suite(["./test/test_stack_discipline"]))
     gate("in-memory unit suite (Release)",
          lambda: suite(["./test/test_unit_app"]))
+    gate("html + pw unit suite (Release)",
+         lambda: suite(["./test/test_unit_extras"]))
+    gate("redis RESP2 suite (Release)",
+         lambda: suite(["python3", "test/test_redis.py", "./test/test_redis", "Release"]))
+    gate("postgres Wire v3 + SCRAM suite (Release)",
+         lambda: suite(["python3", "test/test_pg.py", "./test/test_pg", "Release"]))
+    gate("outbound HTTP/1.1 suite (Release)",
+         lambda: suite(["python3", "test/test_http.py", "./test/test_http", "Release"]))
     gate("transport suite (Release)",
          lambda: suite(["python3", "test/test_transport.py", "./src/server_minimal"]))
     gate("framework suite (Release)",
@@ -560,17 +655,35 @@ def cmd_test(_args):
          lambda: suite(["python3", "test/test_dsl.py", "./test/app_dsl", "18430", "Release"]))
     gate("net suite (Release)",
          lambda: suite(["python3", "test/test_net.py", "./test/app_net", "18470", "Release"]))
+    gate("cross-worker WS pub/sub suite (Release)",
+         lambda: suite(["python3", "test/test_ws_pubsub.py", "./test/app_ws_pubsub", "18490", "Release"]))
+    gate("native TLS HTTPS/WSS suite (Release)",
+         lambda: suite(["python3", "test/test_tls.py", "./test/app_tls", "18495", "Release"]))
     gate("build: ASan server + unit + helpers + dsl + net + fullstack-test + fullstack", lambda: [
         build_asan("src/server.goose", "src/server_asan"),
         build_asan("test/test_unit_app.goose", "test/test_unit_app_asan"),
+        build_asan("test/test_unit_extras.goose", "test/test_unit_extras_asan"),
+        build_asan("test/test_redis.goose", "test/test_redis_asan"),
+        build_asan("test/test_pg.goose", "test/test_pg_asan"),
+        build_asan("test/test_http.goose", "test/test_http_asan"),
         build_asan("test/helpers_app.goose", "test/helpers_app_asan"),
         build_asan("test/app_dsl.goose", "test/app_dsl_asan"),
         build_asan("test/app_net.goose", "test/app_net_asan"),
+        build_asan("test/app_ws_pubsub.goose", "test/app_ws_pubsub_asan"),
+        build_asan("test/app_tls.goose", "test/app_tls_asan"),
         build_asan("test/app_fullstack.goose", "test/app_fullstack_asan"),
         build_asan("examples/fullstack_todo/app.goose", "examples/fullstack_todo/app_asan"),
     ])
     gate("in-memory unit suite (ASan+UBSan+LSan)",
          lambda: suite(["./test/test_unit_app_asan"]))
+    gate("html + pw unit suite (ASan+UBSan+LSan)",
+         lambda: suite(["./test/test_unit_extras_asan"]))
+    gate("redis RESP2 suite (ASan+UBSan+LSan)",
+         lambda: suite(["python3", "test/test_redis.py", "./test/test_redis_asan", "ASan"]))
+    gate("postgres Wire v3 + SCRAM suite (ASan+UBSan+LSan)",
+         lambda: suite(["python3", "test/test_pg.py", "./test/test_pg_asan", "ASan"]))
+    gate("outbound HTTP/1.1 suite (ASan+UBSan+LSan)",
+         lambda: suite(["python3", "test/test_http.py", "./test/test_http_asan", "ASan"]))
     gate("framework suite (ASan+UBSan+LSan)",
          lambda: suite(["python3", "test/test_framework.py", "./src/server_asan", "18310", "ASan"]))
     gate("web-helper suite (ASan+UBSan+LSan)",
@@ -579,6 +692,10 @@ def cmd_test(_args):
          lambda: suite(["python3", "test/test_dsl.py", "./test/app_dsl_asan", "18460", "ASan"]))
     gate("net suite (ASan+UBSan+LSan)",
          lambda: suite(["python3", "test/test_net.py", "./test/app_net_asan", "18471", "ASan"]))
+    gate("cross-worker WS pub/sub suite (ASan+UBSan+LSan)",
+         lambda: suite(["python3", "test/test_ws_pubsub.py", "./test/app_ws_pubsub_asan", "18491", "ASan"]))
+    gate("native TLS HTTPS/WSS suite (ASan+UBSan+LSan)",
+         lambda: suite(["python3", "test/test_tls.py", "./test/app_tls_asan", "18496", "ASan"]))
     gate("fullstack suite (Release)",
          lambda: suite(["python3", "test/test_fullstack.py", "./test/app_fullstack", "18440", "Release"]))
     gate("fullstack suite (ASan+UBSan+LSan)",

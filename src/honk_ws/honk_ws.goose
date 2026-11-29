@@ -218,6 +218,45 @@ fn close(w: Ws&, code: i64 = 1000) {
     }
     w.closed = true;
 }
+
+// --- Cross-worker WebSocket Pub/Sub (zero external deps, AF_UNIX SOCK_DGRAM bus) ---
+
+// Subscribe this WebSocket connection to `room` (auto-unsubscribed on close).
+inline fn join(w: Ws&, room: const u8[:]) -> bool {
+    if w.closed || w.fd < 0 { return false; }
+    return honk_ws_join(w.fd, room) != 0;
+}
+
+// Unsubscribe this WebSocket connection from `room`.
+inline fn leave(w: Ws&, room: const u8[:]) {
+    if w.fd >= 0 { honk_ws_leave(w.fd, room); }
+}
+
+// Broadcast UTF-8 text to all connections in `room` across ALL forked workers.
+inline fn broadcast(w: Ws&, room: const u8[:], text: const u8[:]) -> i64 {
+    let _ = w;
+    return honk_ws_broadcast(room, text, 1, -1);
+}
+
+// Broadcast UTF-8 text to all connections in `room` across ALL workers except sender `w`.
+inline fn broadcast_others(w: Ws&, room: const u8[:], text: const u8[:]) -> i64 {
+    return honk_ws_broadcast(room, text, 1, w.fd);
+}
+
+// Broadcast binary payload to all connections in `room` across ALL workers.
+inline fn broadcast_bytes(w: Ws&, room: const u8[:], data: const u8[:]) -> i64 {
+    let _ = w;
+    return honk_ws_broadcast(room, data, 2, -1);
+}
+
+// Broadcast from any HTTP route or handler to all WS subscribers in `room` across all workers.
+inline fn ws_broadcast(room: const u8[:], text: const u8[:]) -> i64 {
+    return honk_ws_broadcast(room, text, 1, -1);
+}
+
+inline fn ws_broadcast_bytes(room: const u8[:], data: const u8[:]) -> i64 {
+    return honk_ws_broadcast(room, data, 2, -1);
+}
 // Strict UTF-8 validity for text messages (RFC 6455 §8.1): rejects
 // overlong encodings, surrogate halves, and codepoints above U+10FFFF.
 fn ws_utf8_valid(s: const u8[:]) -> bool {

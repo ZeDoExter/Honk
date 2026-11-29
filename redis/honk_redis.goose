@@ -1,0 +1,542 @@
+// honk_redis.goose -- opt-in zero-external-dep Redis client (RESP2 over TCP/Unix).
+//
+// Declared beside honk_redis.build so apps need no .build file of their own:
+//   import honk from "../..";
+//   import honk_redis from "../../redis";
+//
+// Links zero external libraries (uses POSIX libc sockets in honk_sock_shim.c);
+// apps that do not import honk_redis compile 0 bytes of this module.
+//
+// Multi-worker rule (same as honk_sqlite): open one `Redis` connection per
+// worker AFTER `honk::workers()` / `honk::workers_env()`, never share an fd
+// across forked processes.
+
+namespace honk_redis;
+
+import std;
+
+extern fn hsock_connect_tcp(host: const u8[:], port: i32, timeout_ms: i32) -> i32;
+extern fn hsock_connect_unix(path: const u8[:], timeout_ms: i32) -> i32;
+extern fn hsock_send_all(fd: i32, data: const u8[:], timeout_ms: i32) -> i64;
+extern fn hsock_recv_some(fd: i32, out: u8[>..]&, max_bytes: i64, timeout_ms: i32) -> i64;
+extern fn hsock_close(fd: i32) -> i32;
+
+const REDIS_MAX_BULK: i64 = 16777216; // 16 MiB cap on a single bulk reply
+const REDIS_MAX_ARRAY: i64 = 65536;   // cap on array element count
+
+// Reply kind tags returned by low-level `resp_read`.
+const RESP_ERR_IO: i64 = -1;
+const RESP_TIMEOUT: i64 = -2;
+const RESP_SIMPLE: i64 = 1; // +OK
+const RESP_ERROR: i64 = 2;  // -ERR ...
+const RESP_INT: i64 = 3;    // :123
+const RESP_BULK: i64 = 4;   // $len\r\n...
+const RESP_NIL: i64 = 5;    // $-1 or *-1
+const RESP_ARRAY: i64 = 6;  // *n
+
+// Value-owned Redis connection with an inline read-ahead buffer so pipelined
+// or split-packet RESP replies never lose bytes between calls.
+struct Redis {
+    fd: i32,
+    timeout_ms: i32,
+    rx: u8[4096],
+    rx_pos: i64,
+    rx_len: i64,
+}
+
+// Connect to Redis over TCP (`"127.0.0.1"`, 6379) or Unix socket
+// (`"unix:/var/run/redis/redis.sock"`, 0).
+fn redis_connect(host: const u8[:], port: i32 = 6379, timeout_ms: i32 = 3000) -> Redis, bool {
+    var r = Redis { fd: -1, timeout_ms: timeout_ms, rx: [0; 4096], rx_pos: 0, rx_len: 0 };
+    if host.len > 5 && host[..5] == "unix:" {
+        r.fd = hsock_connect_unix(host[5..], timeout_ms);
+    } else {
+        r.fd = hsock_connect_tcp(host, port, timeout_ms);
+    }
+    return r, r.fd >= 0;
+}
+
+fn redis_close(r: Redis&) {
+    if r.fd >= 0 {
+        hsock_close(r.fd);
+        r.fd = -1;
+    }
+    r.rx_pos = 0;
+    r.rx_len = 0;
+}
+
+// --- buffered socket reader (16 KiB recv chunks stashed in r.rx) ---
+
+fn rx_fill(r: Redis&, timeout_ms: i32) -> i64 {
+    if r.fd < 0 { return RESP_ERR_IO; }
+    r.rx_pos = 0;
+    r.rx_len = 0;
+    var tmp: u8[>..] = [];
+    let n = hsock_recv_some(r.fd, tmp, 4096, timeout_ms);
+    if n <= 0 { return if n == -2 { RESP_TIMEOUT } else { RESP_ERR_IO }; }
+    for i in n { r.rx[i] = tmp[i]; }
+    r.rx_len = n;
+    return n;
+}
+
+// Read one CRLF-terminated line (excluding `\r\n`) into `out`.
+// Returns `(line_slice, status)` where status is `1` ok, `-2` timeout, `-1` err.
+fn rx_read_line(r: Redis&, out: u8[>..]&, timeout_ms: i32) -> const u8[:], i64 {
+    let start = out.len;
+    var prev_cr = false;
+    while out.len - start <= 65536 {
+        if r.rx_pos >= r.rx_len {
+            let rc = rx_fill(r, timeout_ms);
+            if rc <= 0 { return "", rc; }
+        }
+        while r.rx_pos < r.rx_len {
+            let ch = r.rx[r.rx_pos];
+            r.rx_pos++;
+            if prev_cr && ch == '\n' {
+                return out[start .. out.len - 1], 1;
+            }
+            out.push(ch);
+            prev_cr = ch == '\r';
+        }
+    }
+    return "", RESP_ERR_IO;
+}
+
+// Read exactly `n` raw bytes into `out`. Returns `1` ok, `-2` timeout, `-1` err.
+fn rx_read_exact(r: Redis&, n: i64, out: u8[>..]&, timeout_ms: i32) -> i64 {
+    var rem = n;
+    while rem > 0 {
+        let avail = r.rx_len - r.rx_pos;
+        if avail <= 0 {
+            let rc = rx_fill(r, timeout_ms);
+            if rc <= 0 { return rc; }
+            continue;
+        }
+        let take = if rem < avail { rem } else { avail };
+        out.append(r.rx[r.rx_pos .. r.rx_pos + take]);
+        r.rx_pos = r.rx_pos + take;
+        rem = rem - take;
+    }
+    return 1;
+}
+
+fn parse_resp_i64(s: const u8[:]) -> i64, bool {
+    if s.len == 0 || s.len > 20 { return 0, false; }
+    var neg = false;
+    var i: i64 = 0;
+    if s[0] == '-' {
+        neg = true;
+        i = 1;
+        if s.len == 1 { return 0, false; }
+    }
+    var v: i64 = 0;
+    while i < s.len {
+        let ch = s[i];
+        if ch < '0' || ch > '9' { return 0, false; }
+        v = v * 10 + (ch - '0');
+        i++;
+    }
+    return if neg { -v } else { v }, true;
+}
+
+// --- RESP2 request encoder ---
+
+inline fn resp_start(buf: u8[>..]&, argc: i64) {
+    buf.push('*');
+    format(buf, argc);
+    buf.append("\r\n");
+}
+
+inline fn resp_arg(buf: u8[>..]&, arg: const u8[:]) {
+    buf.push('$');
+    format(buf, arg.len);
+    buf.append("\r\n");
+    buf.append(arg);
+    buf.append("\r\n");
+}
+
+inline fn resp_arg_int(buf: u8[>..]&, val: i64) {
+    var tmp: u8[>..] = [];
+    format(tmp, val);
+    resp_arg(buf, tmp[..]);
+}
+
+// --- RESP2 reply reader ---
+
+struct RespReply {
+    kind: i64,     // RESP_*
+    int_val: i64,  // RESP_INT value or RESP_ARRAY element count
+    off: i64,      // byte offset into caller's `out` buffer
+    len: i64,      // byte length in caller's `out` buffer
+}
+
+// Read one RESP2 value header/body (for `RESP_ARRAY`, returns count in `int_val`
+// and leaves the caller to read `int_val` child elements).
+fn resp_read_one(r: Redis&, out: u8[>..]&, timeout_ms: i32) -> RespReply {
+    var bad = RespReply { kind: RESP_ERR_IO, int_val: 0, off: 0, len: 0 };
+    var line_buf: u8[>..] = [];
+    let line, rc = rx_read_line(r, line_buf, timeout_ms);
+    if rc <= 0 {
+        bad.kind = rc;
+        return bad;
+    }
+    if line.len == 0 { return bad; }
+    let tag = line[0];
+    let body = line[1..];
+
+    if tag == '+' {
+        let off = out.len;
+        out.append(body);
+        return RespReply { kind: RESP_SIMPLE, int_val: 0, off: off, len: body.len };
+    } else if tag == '-' {
+        let off = out.len;
+        out.append(body);
+        return RespReply { kind: RESP_ERROR, int_val: 0, off: off, len: body.len };
+    } else if tag == ':' {
+        let v, ok = parse_resp_i64(body);
+        if !ok { return bad; }
+        return RespReply { kind: RESP_INT, int_val: v, off: 0, len: 0 };
+    } else if tag == '$' {
+        let n, ok = parse_resp_i64(body);
+        if !ok { return bad; }
+        if n == -1 { return RespReply { kind: RESP_NIL, int_val: 0, off: 0, len: 0 }; }
+        if n < 0 || n > REDIS_MAX_BULK { return bad; }
+        let off = out.len;
+        let er = rx_read_exact(r, n, out, timeout_ms);
+        if er <= 0 { bad.kind = er; return bad; }
+        var crlf: u8[>..] = [];
+        let cr = rx_read_exact(r, 2, crlf, timeout_ms);
+        if cr <= 0 || crlf.len != 2 || crlf[0] != '\r' || crlf[1] != '\n' {
+            bad.kind = if cr <= 0 { cr } else { RESP_ERR_IO };
+            return bad;
+        }
+        return RespReply { kind: RESP_BULK, int_val: n, off: off, len: n };
+    } else if tag == '*' {
+        let n, ok = parse_resp_i64(body);
+        if !ok { return bad; }
+        if n == -1 { return RespReply { kind: RESP_NIL, int_val: 0, off: 0, len: 0 }; }
+        if n < 0 || n > REDIS_MAX_ARRAY { return bad; }
+        return RespReply { kind: RESP_ARRAY, int_val: n, off: 0, len: 0 };
+    }
+    return bad;
+}
+
+// Skip one complete RESP2 value (including nested arrays, capped at 65536 elements).
+fn resp_skip(r: Redis&, timeout_ms: i32) -> bool {
+    var rem: i64 = 1;
+    var steps: i64 = 0;
+    while rem > 0 {
+        if steps >= REDIS_MAX_ARRAY { return false; }
+        steps++;
+        var scratch: u8[>..] = [];
+        let rep = resp_read_one(r, scratch, timeout_ms);
+        if rep.kind <= 0 { return false; }
+        rem--;
+        if rep.kind == RESP_ARRAY {
+            if rep.int_val > REDIS_MAX_ARRAY - rem { return false; }
+            rem = rem + rep.int_val;
+        }
+    }
+    return true;
+}
+
+// Send a pre-encoded RESP2 command buffer and read one reply into `out`.
+fn raw_cmd(r: Redis&, wire: const u8[:], out: u8[>..]&) -> RespReply {
+    if hsock_send_all(r.fd, wire, r.timeout_ms) != wire.len {
+        return RespReply { kind: RESP_ERR_IO, int_val: 0, off: 0, len: 0 };
+    }
+    return resp_read_one(r, out, r.timeout_ms);
+}
+
+// --- ergonomic high-level commands ---
+
+fn ping(r: Redis&) -> bool {
+    var w: u8[>..] = [];
+    resp_start(w, 1);
+    resp_arg(w, "PING");
+    var out: u8[>..] = [];
+    let rep = raw_cmd(r, w[..], out);
+    return (rep.kind == RESP_SIMPLE || rep.kind == RESP_BULK)
+        && out[rep.off .. rep.off + rep.len] == "PONG";
+}
+
+fn auth(r: Redis&, password: const u8[:]) -> bool {
+    var w: u8[>..] = [];
+    resp_start(w, 2);
+    resp_arg(w, "AUTH");
+    resp_arg(w, password);
+    var out: u8[>..] = [];
+    let rep = raw_cmd(r, w[..], out);
+    return rep.kind == RESP_SIMPLE && out[rep.off .. rep.off + rep.len] == "OK";
+}
+
+fn auth_user(r: Redis&, username: const u8[:], password: const u8[:]) -> bool {
+    var w: u8[>..] = [];
+    resp_start(w, 3);
+    resp_arg(w, "AUTH");
+    resp_arg(w, username);
+    resp_arg(w, password);
+    var out: u8[>..] = [];
+    let rep = raw_cmd(r, w[..], out);
+    return rep.kind == RESP_SIMPLE && out[rep.off .. rep.off + rep.len] == "OK";
+}
+
+fn select_db(r: Redis&, db: i64) -> bool {
+    var w: u8[>..] = [];
+    resp_start(w, 2);
+    resp_arg(w, "SELECT");
+    resp_arg_int(w, db);
+    var out: u8[>..] = [];
+    let rep = raw_cmd(r, w[..], out);
+    return rep.kind == RESP_SIMPLE && out[rep.off .. rep.off + rep.len] == "OK";
+}
+
+// `GET key` -> `(value_slice_in_out, found)`. Nil or error returns `("", false)`.
+fn get(r: Redis&, key: const u8[:], out: u8[>..]&) -> const u8[:], bool {
+    var w: u8[>..] = [];
+    resp_start(w, 2);
+    resp_arg(w, "GET");
+    resp_arg(w, key);
+    let rep = raw_cmd(r, w[..], out);
+    if rep.kind == RESP_BULK || rep.kind == RESP_SIMPLE {
+        return out[rep.off .. rep.off + rep.len], true;
+    }
+    return "", false;
+}
+
+// `SET key val [EX ex_sec]`. Returns true on `+OK`.
+fn set(r: Redis&, key: const u8[:], val: const u8[:], ex_sec: i64 = 0) -> bool {
+    var w: u8[>..] = [];
+    if ex_sec > 0 {
+        resp_start(w, 5);
+        resp_arg(w, "SET");
+        resp_arg(w, key);
+        resp_arg(w, val);
+        resp_arg(w, "EX");
+        resp_arg_int(w, ex_sec);
+    } else {
+        resp_start(w, 3);
+        resp_arg(w, "SET");
+        resp_arg(w, key);
+        resp_arg(w, val);
+    }
+    var out: u8[>..] = [];
+    let rep = raw_cmd(r, w[..], out);
+    return rep.kind == RESP_SIMPLE && out[rep.off .. rep.off + rep.len] == "OK";
+}
+
+// `SET key val NX [EX ex_sec]` (atomic lock/idempotency). True if set, false if existed/err.
+fn set_nx(r: Redis&, key: const u8[:], val: const u8[:], ex_sec: i64 = 0) -> bool {
+    var w: u8[>..] = [];
+    if ex_sec > 0 {
+        resp_start(w, 6);
+        resp_arg(w, "SET");
+        resp_arg(w, key);
+        resp_arg(w, val);
+        resp_arg(w, "NX");
+        resp_arg(w, "EX");
+        resp_arg_int(w, ex_sec);
+    } else {
+        resp_start(w, 4);
+        resp_arg(w, "SET");
+        resp_arg(w, key);
+        resp_arg(w, val);
+        resp_arg(w, "NX");
+    }
+    var out: u8[>..] = [];
+    let rep = raw_cmd(r, w[..], out);
+    return rep.kind == RESP_SIMPLE && out[rep.off .. rep.off + rep.len] == "OK";
+}
+
+fn del(r: Redis&, key: const u8[:]) -> i64, bool {
+    var w: u8[>..] = [];
+    resp_start(w, 2);
+    resp_arg(w, "DEL");
+    resp_arg(w, key);
+    var out: u8[>..] = [];
+    let rep = raw_cmd(r, w[..], out);
+    if rep.kind == RESP_INT { return rep.int_val, true; }
+    return 0, false;
+}
+
+fn exists(r: Redis&, key: const u8[:]) -> bool {
+    var w: u8[>..] = [];
+    resp_start(w, 2);
+    resp_arg(w, "EXISTS");
+    resp_arg(w, key);
+    var out: u8[>..] = [];
+    let rep = raw_cmd(r, w[..], out);
+    return rep.kind == RESP_INT && rep.int_val > 0;
+}
+
+fn expire(r: Redis&, key: const u8[:], sec: i64) -> bool {
+    var w: u8[>..] = [];
+    resp_start(w, 3);
+    resp_arg(w, "EXPIRE");
+    resp_arg(w, key);
+    resp_arg_int(w, sec);
+    var out: u8[>..] = [];
+    let rep = raw_cmd(r, w[..], out);
+    return rep.kind == RESP_INT && rep.int_val == 1;
+}
+
+fn ttl(r: Redis&, key: const u8[:]) -> i64, bool {
+    var w: u8[>..] = [];
+    resp_start(w, 2);
+    resp_arg(w, "TTL");
+    resp_arg(w, key);
+    var out: u8[>..] = [];
+    let rep = raw_cmd(r, w[..], out);
+    if rep.kind == RESP_INT { return rep.int_val, true; }
+    return -2, false;
+}
+
+fn incr(r: Redis&, key: const u8[:]) -> i64, bool {
+    var w: u8[>..] = [];
+    resp_start(w, 2);
+    resp_arg(w, "INCR");
+    resp_arg(w, key);
+    var out: u8[>..] = [];
+    let rep = raw_cmd(r, w[..], out);
+    if rep.kind == RESP_INT { return rep.int_val, true; }
+    return 0, false;
+}
+
+fn incr_by(r: Redis&, key: const u8[:], delta: i64) -> i64, bool {
+    var w: u8[>..] = [];
+    resp_start(w, 3);
+    resp_arg(w, "INCRBY");
+    resp_arg(w, key);
+    resp_arg_int(w, delta);
+    var out: u8[>..] = [];
+    let rep = raw_cmd(r, w[..], out);
+    if rep.kind == RESP_INT { return rep.int_val, true; }
+    return 0, false;
+}
+
+fn hset(r: Redis&, key: const u8[:], field: const u8[:], val: const u8[:]) -> bool {
+    var w: u8[>..] = [];
+    resp_start(w, 4);
+    resp_arg(w, "HSET");
+    resp_arg(w, key);
+    resp_arg(w, field);
+    resp_arg(w, val);
+    var out: u8[>..] = [];
+    let rep = raw_cmd(r, w[..], out);
+    return rep.kind == RESP_INT;
+}
+
+fn hget(r: Redis&, key: const u8[:], field: const u8[:], out: u8[>..]&) -> const u8[:], bool {
+    var w: u8[>..] = [];
+    resp_start(w, 3);
+    resp_arg(w, "HGET");
+    resp_arg(w, key);
+    resp_arg(w, field);
+    let rep = raw_cmd(r, w[..], out);
+    if rep.kind == RESP_BULK { return out[rep.off .. rep.off + rep.len], true; }
+    return "", false;
+}
+
+fn lpush(r: Redis&, key: const u8[:], val: const u8[:]) -> i64, bool {
+    var w: u8[>..] = [];
+    resp_start(w, 3);
+    resp_arg(w, "LPUSH");
+    resp_arg(w, key);
+    resp_arg(w, val);
+    var out: u8[>..] = [];
+    let rep = raw_cmd(r, w[..], out);
+    if rep.kind == RESP_INT { return rep.int_val, true; }
+    return 0, false;
+}
+
+fn rpush(r: Redis&, key: const u8[:], val: const u8[:]) -> i64, bool {
+    var w: u8[>..] = [];
+    resp_start(w, 3);
+    resp_arg(w, "RPUSH");
+    resp_arg(w, key);
+    resp_arg(w, val);
+    var out: u8[>..] = [];
+    let rep = raw_cmd(r, w[..], out);
+    if rep.kind == RESP_INT { return rep.int_val, true; }
+    return 0, false;
+}
+
+fn lpop(r: Redis&, key: const u8[:], out: u8[>..]&) -> const u8[:], bool {
+    var w: u8[>..] = [];
+    resp_start(w, 2);
+    resp_arg(w, "LPOP");
+    resp_arg(w, key);
+    let rep = raw_cmd(r, w[..], out);
+    if rep.kind == RESP_BULK { return out[rep.off .. rep.off + rep.len], true; }
+    return "", false;
+}
+
+// --- Pub/Sub (cross-worker / cross-node messaging) ---
+
+fn publish(r: Redis&, channel: const u8[:], msg: const u8[:]) -> i64, bool {
+    var w: u8[>..] = [];
+    resp_start(w, 3);
+    resp_arg(w, "PUBLISH");
+    resp_arg(w, channel);
+    resp_arg(w, msg);
+    var out: u8[>..] = [];
+    let rep = raw_cmd(r, w[..], out);
+    if rep.kind == RESP_INT { return rep.int_val, true; }
+    return 0, false;
+}
+
+// Subscribe and wait for the `["subscribe", channel, count]` ack frame.
+fn subscribe(r: Redis&, channel: const u8[:]) -> bool {
+    var w: u8[>..] = [];
+    resp_start(w, 2);
+    resp_arg(w, "SUBSCRIBE");
+    resp_arg(w, channel);
+    var scratch: u8[>..] = [];
+    let rep = raw_cmd(r, w[..], scratch);
+    if rep.kind != RESP_ARRAY || rep.int_val != 3 { return false; }
+    let k = resp_read_one(r, scratch, r.timeout_ms);
+    let ch = resp_read_one(r, scratch, r.timeout_ms);
+    let cnt = resp_read_one(r, scratch, r.timeout_ms);
+    if k.kind != RESP_BULK || ch.kind != RESP_BULK || cnt.kind != RESP_INT { return false; }
+    return scratch[k.off .. k.off + k.len] == "subscribe";
+}
+
+fn unsubscribe(r: Redis&, channel: const u8[:]) -> bool {
+    var w: u8[>..] = [];
+    resp_start(w, 2);
+    resp_arg(w, "UNSUBSCRIBE");
+    resp_arg(w, channel);
+    var scratch: u8[>..] = [];
+    let rep = raw_cmd(r, w[..], scratch);
+    if rep.kind != RESP_ARRAY || rep.int_val != 3 { return false; }
+    let k = resp_read_one(r, scratch, r.timeout_ms);
+    let ch = resp_read_one(r, scratch, r.timeout_ms);
+    let cnt = resp_read_one(r, scratch, r.timeout_ms);
+    if k.kind != RESP_BULK || ch.kind != RESP_BULK || cnt.kind != RESP_INT { return false; }
+    return scratch[k.off .. k.off + k.len] == "unsubscribe";
+}
+
+// Wait up to `timeout_ms` for a published `["message", channel, payload]` frame.
+// Appends channel to `ch_out` and payload to `msg_out`.
+// Returns `(channel, payload, status)`: `1` = message, `0` = timeout, `-1` = error/EOF.
+fn next_message(r: Redis&, ch_out: u8[>..]&, msg_out: u8[>..]&, timeout_ms: i32 = 1000) -> const u8[:], const u8[:], i64 {
+    var kbuf: u8[>..] = [];
+    let arr = resp_read_one(r, kbuf, timeout_ms);
+    if arr.kind == RESP_TIMEOUT { return "", "", 0; }
+    if arr.kind != RESP_ARRAY || arr.int_val < 3 { return "", "", -1; }
+    let kind_r = resp_read_one(r, kbuf, r.timeout_ms);
+    if kind_r.kind != RESP_BULK { return "", "", -1; }
+    let ch_r = resp_read_one(r, ch_out, r.timeout_ms);
+    if ch_r.kind != RESP_BULK { return "", "", -1; }
+    let msg_r = resp_read_one(r, msg_out, r.timeout_ms);
+    if msg_r.kind != RESP_BULK { return "", "", -1; }
+    var extra: i64 = 3;
+    while extra < arr.int_val {
+        if !resp_skip(r, r.timeout_ms) { return "", "", -1; }
+        extra++;
+    }
+    if kbuf[kind_r.off .. kind_r.off + kind_r.len] != "message" {
+        return "", "", 0;
+    }
+    return ch_out[ch_r.off .. ch_r.off + ch_r.len], msg_out[msg_r.off .. msg_r.off + msg_r.len], 1;
+}

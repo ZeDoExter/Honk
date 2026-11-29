@@ -7,7 +7,7 @@ heap allocations — at `95%` of hand-written C speed.
 
 ```sh
 git clone https://github.com/ZeDoExter/Honk.git && cd Honk
-./honk doctor                              # checks gcc + pinned Goose + wrk
+./honk setup                               # clones + builds pinned Goose compiler
 ./honk new my-api && ./honk dev my-api     # scaffold single main.goose + auto-reload
 curl http://127.0.0.1:18080/               # Hello from my-api!
 ```
@@ -59,12 +59,12 @@ How it gets there:
 | Doc | For |
 |---|---|
 | [`docs/QUICKSTART.md`](docs/QUICKSTART.md) | 5-minute tutorial + Goose cheat sheet |
-| [`docs/GUIDE.md`](docs/GUIDE.md) | Recipes: routing, JSON, auth, CORS, cookies, static, SQLite, deploy |
+| [`docs/GUIDE.md`](docs/GUIDE.md) | Recipes: routing, JSON, HTML, auth, CORS, static, gzip, WS, SQLite, deploy |
 | [`docs/API.md`](docs/API.md) | Every public function, one table per module |
 | [`examples/quickstart/`](examples/quickstart/) | Commented single-file API (`:params`, bearer auth, validated JSON POST) |
 | [`examples/fullstack_todo/`](examples/fullstack_todo/) | ~45-line single-file Todo app (`sendfile` UI + SQLite API) |
-| [`docs/DECISIONS.md`](docs/DECISIONS.md) | Architecture decision record (D-001…) |
-| [`docs/history/`](docs/history/) | Development log: transport → framework → shootout → DX → v0.1.0 |
+| [`examples/chat/`](examples/chat/) | Multi-room WebSocket chat dogfood app (rooms + JWT + SQLite + rate limits) |
+| [`docs/DECISIONS.md`](docs/DECISIONS.md) | Architecture decision record (D-001–D-027) |
 
 ## Build, test, deploy
 
@@ -105,11 +105,8 @@ Caddy); Honk speaks plain HTTP/1.1 with keep-alive + pipelining.
 
 10-framework shootout, single core pinned (`taskset -c 0`, 1 worker each),
 `wrk -t2 -c64 -d5s` on sibling cores, 5 interleaved rounds, medians.
-**WSL2 indicative** — ratios are the robust readout; re-run on bare metal with
-`python3 bench/run_bench_compete.py`. Full methodology + versions:
-[`docs/history/phase3-report.md`](docs/history/phase3-report.md); round data:
-`bench/bench_compete_results.json` (re-measured on current `master`, control
-rebuilt `gcc -O2` + `picohttpparser.c`).
+**WSL2 indicative** — ratios are the robust readout (the full `bench/` harness
+is preserved in git history at tag `v1.0.1`).
 
 **Throughput, `req/s` (median of 5)**
 
@@ -151,30 +148,27 @@ no pre-serialized literals, no strawman configs.
 
 ## Capabilities & roadmap
 
-**Today**: `./honk` CLI (`setup`/`doctor`/`new [--git]`/`dev`/`build`/`test`),
-zero-sidecar `honk` package (`import honk from "ZeDoExter/Honk@v1.0.1";`),
-one-call `honk::listen` + unified pattern routing (`get`/`post`/`put`/`patch`/`delete`/`options`/`all`,
-nestable `app.group("/api")`, named `app.param("id")` + `param_dec` + suffixes like `/todos/:id/toggle`,
-`/*` `app.tail`, typed `*_int` routes, and automatic `404`/`405` tracking),
-one-line lifecycle & guards (`app.cors()`, `app.bearer()`, `app.rate_limit()`,
-`app.json_errors()`, `app.server_timing()`, `app.after()`), opt-in zero-dependency
-`honk_auth` (`HS256` JWT issue/verify/guard + HMAC-signed cookies + `delete_cookie`),
-nested `app.json` / `app.json_list` streaming (`j.set`, `j.obj`, `j.arr`) +
-field-named `require_*` validators, URL-encoded forms (`app.form`, `require_form`) +
-zero-copy RFC 7578 `multipart/form-data` file uploads (`app.multipart_file`, `each_part`),
-outbound HTTP/1.1 chunked streaming (`app.stream`) + Server-Sent Events (`app.sse`),
-inbound `Transfer-Encoding: chunked` request decoding (with `CL+TE` smuggling defense),
-opt-in non-blocking RFC 6455 WebSockets (`honk_ws`: `app.ws` per-message callback, `send_json`, auto `Ping`/`Pong`),
-opt-in OpenAPI `3.1.0` + interactive Scalar Docs UI (`honk_openapi`: `app.openapi`, `app.docs`),
-`client_ip` / `real_ip`, kernel-`sendfile` static serving (`static_dir` +
-`ETag`/`304 Not Modified`) + single-binary compile-time `app.embed` (`embed_file`),
-opt-in `sqlite/` package (`db_connect`, `BOOLEAN`-aware `sql_json` streaming,
-`insert_text`/`run_int` + low-level `Stmt`), opt-in zero-socket in-memory unit
-test harness (`honk::tester()`), strict `400`/`404`/`405`/`429` + `413`/`431`/`501`
-caps, idle + slowloris timeouts, `SIGINT`/`SIGTERM` graceful outbound drain,
-zero-code `$HONK_WORKERS` / `honk::listen_workers` `SO_REUSEPORT` multi-core
-scaling, Linux `epoll`, Docker + GitHub Actions CI.
+**Today**:
 
-**Not yet**: TLS (terminate at a reverse proxy), HTTP/2+. See
-[`docs/DECISIONS.md`](docs/DECISIONS.md) for the architecture record and
-[`docs/history/`](docs/history/) for the development log.
+- **CLI & packaging**: `./honk` CLI (`setup`/`doctor`/`new [--git]`/`dev`/`build`/`test`, `ccache`-accelerated C compiles), zero-sidecar root package (`import honk from "ZeDoExter/Honk@v1.0.1";`), Docker + GitHub Actions CI.
+- **Routing & lifecycle**: `honk::listen`, unified zero-copy pattern routing (`get`/`post`/`put`/`patch`/`delete`/`options`/`all`, nestable `app.group("/api")`, up to 8 named `:params` + `param_dec` + suffixes like `/todos/:id/toggle`, `/*` `app.tail`, typed `*_int` routes, automatic `404`/`405`), `app.cors()` / `app.cors_cfg()` (origin allowlist + `Vary: Origin`), `app.bearer()`, `app.rate_limit()` / `rate_limit_key()`, `app.json_errors()`, `app.server_timing()`, `app.request_id()`, single-write NDJSON `app.access_log()`, `app.after()`.
+- **JSON, forms, & streaming**: nested `app.json` / `app.json_list` streaming (`j.set`, `j.obj`, `j.arr`) + field-named `require_*` validators (string, int, float, bool), URL-encoded forms (`app.form`, `require_form`) + zero-copy RFC 7578 `multipart/form-data` uploads (`app.multipart_file`, `each_part`), inbound `Transfer-Encoding: chunked` decoding (`CL+TE` smuggling defense), outbound chunked streaming (`app.stream`) + Server-Sent Events (`app.sse`).
+- **Static & media delivery**: kernel-`sendfile` `static_dir` / `static_dir_cached` / `static_file` + single-binary compile-time `app.embed` (`embed_file`), `ETag`/`304`, `Last-Modified`/`If-Modified-Since`, single-range `Range` (`206`/`416`) + `If-Range`, and zero-CPU precompressed `.br`/`.gz` sidecars.
+- **Opt-in pure-Goose modules (0 bytes unless imported)**:
+  - `honk_auth`: `HS256` JWT issue/verify/guard + HMAC-signed cookies + `delete_cookie`
+  - `honk_pw`: password hashing with selectable KDF (`Argon2id` default, `scrypt`, `PBKDF2-SHA256`), OS CSPRNG salt, PHC format, constant-time `pw_verify` + `pw_needs_rehash`
+  - `honk_ws`: non-blocking RFC 6455 WebSockets (`app.ws` per-message callback, `send_json`, auto `Ping`/`Pong`, UTF-8 checks) + zero-dep cross-worker room pub/sub (`ws.join`/`leave`/`broadcast`/`broadcast_others`, `honk::ws_broadcast`)
+  - `honk_openapi`: OpenAPI `3.1.0` generator + self-hostable Scalar Docs UI (`app.openapi`, `app.docs`)
+  - `honk_html`: XSS-safe streaming HTML builder (`app.html() { h => … }`, `h.tag`/`void`/`attr_url`/`flag`/`text`/`comment`, `honk::render_html`)
+  - `honk_test`: zero-socket in-memory unit test harness (`honk::tester()`)
+- **Opt-in sibling packages (0 bytes / 0 extra links unless imported)**:
+  - `sqlite/` (`-lsqlite3`): per-worker WAL `db_connect`, `BOOLEAN`-aware `sql_json` / `sql_json_one` / `sql_json_text`, `order_dir`, `like_escape`, `insert_text`/`run_int` + low-level `Stmt`
+  - `gzip/` (`-lz`): explicit per-route dynamic gzip (`app.json_gz`, `text_gz`, `html_gz`, `Accept-Encoding` + `q=0` + `Vary`)
+  - `redis/` (0 external libs): RESP2 client over TCP/Unix (`GET`/`SET`/`EX`/`NX`, `INCR`, hashes, lists, `PUBLISH`/`SUBSCRIBE`/`next_message`, `raw_cmd`)
+  - `postgres/` (0 external libs): PostgreSQL Wire v3.0 over TCP/Unix with `SCRAM-SHA-256` auth, parameterized `$1..$32` queries, and OID-aware `app.pg_json` streaming
+  - `http/` (0 external libs): outbound HTTP/1.1 client over TCP & Unix sockets (`http_get`/`post_json`/`put`/`patch`/`delete`/`head`/`http_unix`, chunked decoding, cross-host auth-stripping redirects)
+  - `tls/` (runtime `libssl.so.3`, zero compile-time `-lssl`): Native TLS 1.2/1.3 HTTPS/1.1 + WSS (`listen_tls`, `listen_tls_workers`, `listen_tls_at`, `static_dir`, multi-worker fork-safe)
+- **Networking & operations**: dual-stack IPv6 (`::`) + IPv4 + Unix domain sockets (`honk::listen_at` / `listen_at_workers` / `$HONK_BIND`), trusted-proxy right-to-left XFF walk (`real_ip_trusted` + unified 128-bit IPv4/IPv6 `parse_cidrs`), strict `400`/`404`/`405`/`429`/`413`/`431`/`501` caps, idle + slowloris timeouts, `SIGINT`/`SIGTERM` graceful outbound drain, zero-code `$HONK_WORKERS` / `honk::listen_workers` `SO_REUSEPORT` multi-core scaling on Linux `epoll`.
+
+**Not yet**: HTTP/2, HTTP/3 (terminate at Caddy/nginx when needed). See
+[`docs/DECISIONS.md`](docs/DECISIONS.md) for the architecture record.
