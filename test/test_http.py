@@ -1,13 +1,31 @@
 #!/usr/bin/env python3
-"""End-to-end outbound HTTP/1.1 client test harness (TCP, chunked, redirects, Unix socket)."""
+"""End-to-end outbound HTTP/1.1 + HTTPS client test harness (TCP, TLS 1.2/1.3, chunked, redirects, Unix)."""
 
 import os
+import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+
+
+def gen_self_signed(tmp_dir, prefix, cn, san):
+    cert = os.path.join(tmp_dir, f"{prefix}_cert.pem")
+    key = os.path.join(tmp_dir, f"{prefix}_key.pem")
+    subprocess.run(
+        [
+            "openssl", "req", "-x509", "-newkey", "rsa:2048",
+            "-keyout", key, "-out", cert, "-days", "1", "-nodes",
+            "-subj", f"/CN={cn}",
+            "-addext", f"subjectAltName={san}",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return cert, key
 
 
 def read_http_req(conn):
@@ -38,12 +56,15 @@ def read_http_req(conn):
 
 
 class MiniHttpServer:
-    def __init__(self, port2):
+    def __init__(self, port2, tls_port):
         self.port2 = port2
+        self.tls_port = tls_port
         self.stop_flag = False
 
-    def handle(self, conn):
+    def handle(self, conn, tls_ctx=None):
         try:
+            if tls_ctx is not None:
+                conn = tls_ctx.wrap_socket(conn, server_side=True)
             req = read_http_req(conn)
             if req is None:
                 return
@@ -96,19 +117,28 @@ class MiniHttpServer:
             elif target == "/loop":
                 conn.sendall(b"HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             elif target == "/redir-https":
-                conn.sendall(b"HTTP/1.1 302 Found\r\nLocation: https://example.com/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                loc = f"https://127.0.0.1:{self.tls_port}/inspect-auth"
+                conn.sendall(f"HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode())
             elif target == "/unix-ok":
                 b = b"unix-http-ok"
                 conn.sendall(f"HTTP/1.1 200 OK\r\nContent-Length: {len(b)}\r\nConnection: close\r\n\r\n".encode() + b)
             else:
                 conn.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-        except (OSError, ValueError):
+            if tls_ctx is not None:
+                try:
+                    conn.unwrap()
+                except (OSError, ssl.SSLError):
+                    pass
+        except (OSError, ValueError, ssl.SSLError):
             pass
         finally:
-            conn.close()
+            try:
+                conn.close()
+            except OSError:
+                pass
 
 
-def serve_loop(sock, srv):
+def serve_loop(sock, srv, tls_ctx=None):
     sock.settimeout(0.2)
     while not srv.stop_flag:
         try:
@@ -117,43 +147,61 @@ def serve_loop(sock, srv):
             continue
         except OSError:
             break
-        threading.Thread(target=srv.handle, args=(conn,), daemon=True).start()
+        threading.Thread(target=srv.handle, args=(conn, tls_ctx), daemon=True).start()
+
+
+def make_listen_tcp():
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", 0))
+    s.listen(16)
+    return s, s.getsockname()[1]
 
 
 def main():
     binary = sys.argv[1] if len(sys.argv) > 1 else "./test/test_http"
     label = sys.argv[2] if len(sys.argv) > 2 else "Release"
-    print(f"=== Running Outbound HTTP/1.1 Suite [{label}] ({binary}) ===")
-
-    s2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s2.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    s2.bind(("127.0.0.1", 0))
-    port2 = s2.getsockname()[1]
-    s2.listen(16)
-
-    s1 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s1.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    s1.bind(("127.0.0.1", 0))
-    port1 = s1.getsockname()[1]
-    s1.listen(16)
+    print(f"=== Running Outbound HTTP/1.1 + HTTPS Suite [{label}] ({binary}) ===")
 
     tmp_dir = tempfile.mkdtemp(prefix="honk_http_")
+    ca_good, key_good = gen_self_signed(tmp_dir, "good", "localhost", "DNS:localhost,IP:127.0.0.1")
+    ca_wrong, key_wrong = gen_self_signed(tmp_dir, "wrong", "wrong.example.test", "DNS:wrong.example.test")
+
+    ctx_good = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx_good.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx_good.load_cert_chain(ca_good, key_good)
+
+    ctx_wrong = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx_wrong.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx_wrong.load_cert_chain(ca_wrong, key_wrong)
+
+    s1, port1 = make_listen_tcp()
+    s2, port2 = make_listen_tcp()
+    s_tls, tls_port = make_listen_tcp()
+    s_tls_wrong, tls_wrong_port = make_listen_tcp()
+
     unix_path = os.path.join(tmp_dir, "http.sock")
     su = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     su.bind(unix_path)
     su.listen(16)
 
-    srv = MiniHttpServer(port2)
+    srv = MiniHttpServer(port2, tls_port)
     threads = [
-        threading.Thread(target=serve_loop, args=(sock, srv), daemon=True)
-        for sock in (s1, s2, su)
+        threading.Thread(target=serve_loop, args=(s1, srv, None), daemon=True),
+        threading.Thread(target=serve_loop, args=(s2, srv, None), daemon=True),
+        threading.Thread(target=serve_loop, args=(su, srv, None), daemon=True),
+        threading.Thread(target=serve_loop, args=(s_tls, srv, ctx_good), daemon=True),
+        threading.Thread(target=serve_loop, args=(s_tls_wrong, srv, ctx_wrong), daemon=True),
     ]
     for t in threads:
         t.start()
 
     try:
-        r = subprocess.run([binary, str(port1), str(port2), unix_path],
-                           capture_output=True, text=True, timeout=30)
+        r = subprocess.run(
+            [binary, str(port1), str(port2), unix_path,
+             str(tls_port), str(tls_wrong_port), ca_good, ca_wrong],
+            capture_output=True, text=True, timeout=30,
+        )
         if r.returncode != 0:
             print(r.stdout)
             print(r.stderr, file=sys.stderr)
@@ -163,16 +211,12 @@ def main():
         print(f"  {r.stdout.strip()}")
     finally:
         srv.stop_flag = True
-        for sock in (s1, s2, su):
+        for sock in (s1, s2, su, s_tls, s_tls_wrong):
             sock.close()
         for t in threads:
             t.join(timeout=2)
-        try:
-            os.unlink(unix_path)
-            os.rmdir(tmp_dir)
-        except OSError:
-            pass
-    print(f"=== OUTBOUND HTTP/1.1 SUITE PASSED [{label}] ===\n")
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    print(f"=== OUTBOUND HTTP/1.1 + HTTPS SUITE PASSED [{label}] ===\n")
 
 
 if __name__ == "__main__":

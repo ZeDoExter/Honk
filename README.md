@@ -64,7 +64,7 @@ How it gets there:
 | [`examples/quickstart/`](examples/quickstart/) | Commented single-file API (`:params`, bearer auth, validated JSON POST) |
 | [`examples/fullstack_todo/`](examples/fullstack_todo/) | ~45-line single-file Todo app (`sendfile` UI + SQLite API) |
 | [`examples/chat/`](examples/chat/) | Multi-room WebSocket chat dogfood app (rooms + JWT + SQLite + rate limits) |
-| [`docs/DECISIONS.md`](docs/DECISIONS.md) | Architecture decision record (D-001–D-027) |
+| [`docs/DECISIONS.md`](docs/DECISIONS.md) | Architecture decision record (D-001–D-028) |
 
 ## Build, test, deploy
 

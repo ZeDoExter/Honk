@@ -557,23 +557,28 @@ p.add(42);
 app.pg_json_one(pg, "SELECT id, name, active FROM users WHERE id = $1", p);
 ```
 
-## Outbound HTTP/1.1 client (`http/`, zero external C libs)
+## Outbound HTTP/1.1 & HTTPS client (`http/`, zero compile-time `-dev` libs)
 
 ```goose
 import honk from "ZeDoExter/Honk@v1.1.0";
 import honk_http from "../Honk/http";
 
 var buf: u8[>..] = [];
-let r, ok = honk_http::http_post_json("http://127.0.0.1:9000/hook", "{\"ok\":true}", buf);
+// Outbound HTTPS (TLS 1.2/1.3 via runtime libssl.so.3, OS CA store + strict hostname check):
+let r, ok = honk_http::http_post_json("https://api.example.com/hook", "{\"ok\":true}", buf);
 if ok && r.status == 200 {
     app.ok(r.body(buf[..]));
 }
+// Optional custom CA PEM for internal microservice CAs:
+let ri, iok = honk_http::http_get("https://internal.svc:8443/health", buf, "", 5000, "/etc/certs/ca.pem");
 // Local sidecar / Docker daemon over Unix socket:
 let ru, uok = honk_http::http_unix("/var/run/docker.sock", "GET", "/_ping", "", "", buf);
 ```
 
-Plain `http://` and Unix sockets only (`https://` fails closed; terminate
-outbound TLS in a local egress proxy/sidecar if needed). Cross-host redirects
+`https://` lazily loads `libssl.so.3` (fallback `1.1`) at runtime, enforces
+TLS 1.2+ with SNI (DNS names only per RFC 6066) and strict CA + hostname/IP SAN
+verification (fail-closed on untrusted or mismatched certs). Plain `http://`
+never touches `libssl`. Cross-origin redirects (host, port, or scheme change)
 automatically strip `Authorization` and `Cookie` headers.
 
 ## Native TLS — HTTPS/1.1 & WSS (`tls/`, zero compile-time `-lssl`)

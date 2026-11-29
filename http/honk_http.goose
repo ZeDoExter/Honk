@@ -1,16 +1,17 @@
-// honk_http.goose -- opt-in zero-external-dep outbound HTTP/1.1 client (TCP & Unix).
+// honk_http.goose -- opt-in zero-external-dep outbound HTTP/1.1 + HTTPS client (TCP & Unix).
 //
 // Declared beside honk_http.build so apps need no .build file of their own:
 //   import honk from "../..";
 //   import honk_http from "../../http";
 //
-// Reuses src/shim/honk_sock_shim.c (POSIX libc sockets, 0 external -l libs,
-// 0 bytes compiled into binaries that do not import honk_http).
+// Reuses src/shim/honk_sock_shim.c (POSIX libc sockets + lazy runtime
+// dlopen("libssl.so.3") for TLS 1.2/1.3, 0 compile-time -dev libs, 0 bytes
+// compiled into binaries that do not import honk_http).
 //
-// Supports Content-Length, Transfer-Encoding: chunked, EOF-delimited bodies,
-// 204/304/HEAD zero-body rules, redirects (with cross-host auth stripping),
-// and Unix-socket HTTP (`http_unix`). Plain `http://` only — `https://` fails
-// closed (never silently downgraded).
+// Supports http:// and https:// (strict CA + hostname/IP verification, optional
+// custom CA PEM path), Content-Length, Transfer-Encoding: chunked, EOF bodies,
+// 204/304/HEAD zero-body rules, redirects (with cross-origin auth stripping),
+// and Unix-socket HTTP (`http_unix`).
 
 namespace honk_http;
 
@@ -21,6 +22,11 @@ extern fn hsock_connect_unix(path: const u8[:], timeout_ms: i32) -> i32;
 extern fn hsock_send_all(fd: i32, data: const u8[:], timeout_ms: i32) -> i64;
 extern fn hsock_recv_some(fd: i32, out: u8[>..]&, max_bytes: i64, timeout_ms: i32) -> i64;
 extern fn hsock_close(fd: i32) -> i32;
+extern fn hsock_tls_upgrade(fd: i32, host: const u8[:], ca_file: const u8[:], verify_mode: i32, timeout_ms: i32) -> i64;
+extern fn hsock_tls_err() -> i32;
+extern fn hsock_tls_send_all(handle: i64, data: const u8[:], timeout_ms: i32) -> i64;
+extern fn hsock_tls_recv_some(handle: i64, out: u8[>..]&, max_bytes: i64, timeout_ms: i32) -> i64;
+extern fn hsock_tls_close(handle: i64) -> i32;
 
 const HTTP_MAX_HDR: i64 = 65536;     // 64 KiB cap on response header block
 const HTTP_MAX_BODY: i64 = 16777216; // 16 MiB cap on response body
@@ -159,9 +165,10 @@ fn filter_cross_host_hdrs(extra: const u8[:], out: u8[>..]&) {
     }
 }
 
-// --- URL parser (`http://host[:port][/path[?query]]`) ---
+// --- URL parser (`http://` or `https://` + `host[:port][/path[?query]]`) ---
 
 struct ParsedUrl {
+    is_tls: bool,
     host_off: i64,
     host_len: i64,
     port: i32,
@@ -173,18 +180,24 @@ struct ParsedUrl {
 
 fn parse_http_url(url: const u8[:]) -> ParsedUrl, const u8[:], bool {
     var empty = ParsedUrl {
-        host_off: 0, host_len: 0, port: 80, has_explicit_port: false,
+        is_tls: false, host_off: 0, host_len: 0, port: 80, has_explicit_port: false,
         bracket_v6: false, path_off: 0, path_len: 0,
     };
     if has_ctl_or_crlf(url) { return empty, "invalid control char in url", false; }
-    if url.len >= 8 && ascii_eq_ci(url[..8], "https://") {
-        return empty, "https not supported (plain http only)", false;
-    }
-    if url.len < 8 || !ascii_eq_ci(url[..7], "http://") {
-        return empty, "url must start with http://", false;
+    var is_tls = false;
+    var pos: i64 = 0;
+    var port: i32 = 80;
+    if url.len >= 9 && ascii_eq_ci(url[..8], "https://") {
+        is_tls = true;
+        pos = 8;
+        port = 443;
+    } else if url.len >= 8 && ascii_eq_ci(url[..7], "http://") {
+        pos = 7;
+        port = 80;
+    } else {
+        return empty, "url must start with http:// or https://", false;
     }
 
-    var pos: i64 = 7;
     var host_off = pos;
     var host_len: i64 = 0;
     var bracket_v6 = false;
@@ -205,7 +218,6 @@ fn parse_http_url(url: const u8[:]) -> ParsedUrl, const u8[:], bool {
         if host_len == 0 { return empty, "empty host", false; }
     }
 
-    var port: i32 = 80;
     var has_port = false;
     if pos < url.len && url[pos] == ':' {
         pos++;
@@ -227,7 +239,7 @@ fn parse_http_url(url: const u8[:]) -> ParsedUrl, const u8[:], bool {
     let path_off = pos;
     let path_len = path_end - pos;
     return ParsedUrl {
-        host_off: host_off, host_len: host_len, port: port,
+        is_tls: is_tls, host_off: host_off, host_len: host_len, port: port,
         has_explicit_port: has_port, bracket_v6: bracket_v6,
         path_off: path_off, path_len: path_len,
     }, "", true;
@@ -237,6 +249,7 @@ fn parse_http_url(url: const u8[:]) -> ParsedUrl, const u8[:], bool {
 
 struct SockBuf {
     fd: i32,
+    tls: i64,
     timeout_ms: i32,
     rx: u8[4096],
     pos: i64,
@@ -247,7 +260,11 @@ fn sb_fill(sb: SockBuf&) -> i64 {
     sb.pos = 0;
     sb.len = 0;
     var tmp: u8[>..] = [];
-    let n = hsock_recv_some(sb.fd, tmp, 4096, sb.timeout_ms);
+    let n = if sb.tls != 0 {
+        hsock_tls_recv_some(sb.tls, tmp, 4096, sb.timeout_ms)
+    } else {
+        hsock_recv_some(sb.fd, tmp, 4096, sb.timeout_ms)
+    };
     if n <= 0 { return n; }
     for i in n { sb.rx[i] = tmp[i]; }
     sb.len = n;
@@ -326,7 +343,7 @@ fn has_chunked_token(val: const u8[:]) -> bool {
 
 // --- single HTTP/1.1 exchange over an already-connected fd ---
 
-fn http_exchange_fd(fd: i32, method: const u8[:], target: const u8[:], host_hdr: const u8[:],
+fn http_exchange_fd(fd: i32, tls: i64, method: const u8[:], target: const u8[:], host_hdr: const u8[:],
                     req_body: const u8[:], ctype: const u8[:], extra_hdrs: const u8[:],
                     out: u8[>..]&, timeout_ms: i32) -> HttpResp, bool {
     var req: u8[>..] = [];
@@ -360,11 +377,16 @@ fn http_exchange_fd(fd: i32, method: const u8[:], target: const u8[:], host_hdr:
     req.append("\r\n");
     if req_body.len > 0 { req.append(req_body); }
 
-    if hsock_send_all(fd, req[..], timeout_ms) != req.len {
+    let sent = if tls != 0 {
+        hsock_tls_send_all(tls, req[..], timeout_ms)
+    } else {
+        hsock_send_all(fd, req[..], timeout_ms)
+    };
+    if sent != req.len {
         return resp_err("send request failed"), false;
     }
 
-    var sb = SockBuf { fd: fd, timeout_ms: timeout_ms, rx: [0; 4096], pos: 0, len: 0 };
+    var sb = SockBuf { fd: fd, tls: tls, timeout_ms: timeout_ms, rx: [0; 4096], pos: 0, len: 0 };
 
     // Read status line: `HTTP/1.x NNN ...`
     var sl_buf: u8[>..] = [];
@@ -477,13 +499,16 @@ fn http_exchange_fd(fd: i32, method: const u8[:], target: const u8[:], host_hdr:
 
 // --- public request API ---
 
-// Perform an HTTP/1.1 request over TCP with optional redirect following (`301/302/303/307/308`).
-// Strips `Authorization` / `Cookie` headers on cross-host redirects and refuses `https://`.
+// Perform an HTTP/1.1 or HTTPS request over TCP with optional redirect following
+// (`301/302/303/307/308`). Strips `Authorization` / `Cookie` on cross-origin
+// (host, port, or scheme) redirects. `https://` enforces TLS 1.2+ with strict
+// CA + hostname/IP verification (`ca_file == ""` uses OS default CA store).
 fn http_request(method: const u8[:], url: const u8[:], req_body: const u8[:], ctype: const u8[:],
                 out: u8[>..]&, extra_hdrs: const u8[:] = "", timeout_ms: i32 = 5000,
-                max_redirects: i64 = 5) -> HttpResp, bool {
+                max_redirects: i64 = 5, ca_file: const u8[:] = "") -> HttpResp, bool {
     if method.len == 0 || has_ctl_or_crlf(method) { return resp_err("invalid method"), false; }
     if has_ctl_or_crlf(ctype) { return resp_err("invalid content-type"), false; }
+    if has_ctl_or_crlf(ca_file) { return resp_err("invalid ca_file"), false; }
     if !validate_extra_hdrs(extra_hdrs) { return resp_err("invalid extra headers"), false; }
 
     var cur_url: u8[>..] = [];
@@ -515,12 +540,26 @@ fn http_request(method: const u8[:], url: const u8[:], req_body: const u8[:], ct
         let fd = hsock_connect_tcp(host, pu.port, timeout_ms);
         if fd < 0 { return resp_err("connect failed"), false; }
 
+        var tls: i64 = 0;
+        if pu.is_tls {
+            tls = hsock_tls_upgrade(fd, host, ca_file, 1, timeout_ms);
+            if tls == 0 {
+                let te = hsock_tls_err();
+                hsock_close(fd);
+                if te == 1 { return resp_err("tls unavailable (libssl.so.3 not found)"), false; }
+                if te == 2 { return resp_err("tls ca load failed"), false; }
+                if te == 4 { return resp_err("tls certificate verification failed"), false; }
+                return resp_err("tls handshake failed"), false;
+            }
+        }
+
         let saved_out_len = out.len;
         let body_to_send = if send_body { req_body } else { "" };
         let resp, rok = http_exchange_fd(
-            fd, cur_method[..], target, host_hdr[..],
+            fd, tls, cur_method[..], target, host_hdr[..],
             body_to_send, cur_ctype[..], cur_hdrs[..], out, timeout_ms,
         );
+        if tls != 0 { hsock_tls_close(tls); }
         hsock_close(fd);
         if !rok { return resp, false; }
 
@@ -538,7 +577,7 @@ fn http_request(method: const u8[:], url: const u8[:], req_body: const u8[:], ct
         var next_url: u8[>..] = [];
         var same_origin = false;
         if loc[0] == '/' {
-            next_url.append("http://");
+            if pu.is_tls { next_url.append("https://"); } else { next_url.append("http://"); }
             next_url.append(host_hdr[..]);
             next_url.append(loc);
             same_origin = true;
@@ -547,7 +586,7 @@ fn http_request(method: const u8[:], url: const u8[:], req_body: const u8[:], ct
             if !npok { return resp_err(nerr), false; }
             next_url.append(loc);
             let nhost = loc[npu.host_off .. npu.host_off + npu.host_len];
-            same_origin = ascii_eq_ci(nhost, host) && npu.port == pu.port;
+            same_origin = npu.is_tls == pu.is_tls && ascii_eq_ci(nhost, host) && npu.port == pu.port;
         }
 
         if !same_origin && cur_hdrs.len > 0 {
@@ -591,7 +630,7 @@ fn http_unix(sock_path: const u8[:], method: const u8[:], target: const u8[:],
     if !validate_extra_hdrs(extra_hdrs) { return resp_err("invalid extra headers"), false; }
     let fd = hsock_connect_unix(sock_path, timeout_ms);
     if fd < 0 { return resp_err("unix connect failed"), false; }
-    let resp, ok = http_exchange_fd(fd, method, target, "localhost", req_body, ctype, extra_hdrs, out, timeout_ms);
+    let resp, ok = http_exchange_fd(fd, 0, method, target, "localhost", req_body, ctype, extra_hdrs, out, timeout_ms);
     hsock_close(fd);
     return resp, ok;
 }
@@ -599,36 +638,40 @@ fn http_unix(sock_path: const u8[:], method: const u8[:], target: const u8[:],
 // --- convenience shorthands ---
 
 inline fn http_get(url: const u8[:], out: u8[>..]&, extra_hdrs: const u8[:] = "",
-                   timeout_ms: i32 = 5000) -> HttpResp, bool {
-    return http_request("GET", url, "", "", out, extra_hdrs, timeout_ms);
+                   timeout_ms: i32 = 5000, ca_file: const u8[:] = "") -> HttpResp, bool {
+    return http_request("GET", url, "", "", out, extra_hdrs, timeout_ms, 5, ca_file);
 }
 
 inline fn http_head(url: const u8[:], out: u8[>..]&, extra_hdrs: const u8[:] = "",
-                    timeout_ms: i32 = 5000) -> HttpResp, bool {
-    return http_request("HEAD", url, "", "", out, extra_hdrs, timeout_ms);
+                    timeout_ms: i32 = 5000, ca_file: const u8[:] = "") -> HttpResp, bool {
+    return http_request("HEAD", url, "", "", out, extra_hdrs, timeout_ms, 5, ca_file);
 }
 
 inline fn http_post(url: const u8[:], req_body: const u8[:], ctype: const u8[:],
-                    out: u8[>..]&, extra_hdrs: const u8[:] = "", timeout_ms: i32 = 5000) -> HttpResp, bool {
-    return http_request("POST", url, req_body, ctype, out, extra_hdrs, timeout_ms);
+                    out: u8[>..]&, extra_hdrs: const u8[:] = "", timeout_ms: i32 = 5000,
+                    ca_file: const u8[:] = "") -> HttpResp, bool {
+    return http_request("POST", url, req_body, ctype, out, extra_hdrs, timeout_ms, 5, ca_file);
 }
 
 inline fn http_post_json(url: const u8[:], json_body: const u8[:], out: u8[>..]&,
-                         extra_hdrs: const u8[:] = "", timeout_ms: i32 = 5000) -> HttpResp, bool {
-    return http_request("POST", url, json_body, "application/json", out, extra_hdrs, timeout_ms);
+                         extra_hdrs: const u8[:] = "", timeout_ms: i32 = 5000,
+                         ca_file: const u8[:] = "") -> HttpResp, bool {
+    return http_request("POST", url, json_body, "application/json", out, extra_hdrs, timeout_ms, 5, ca_file);
 }
 
 inline fn http_put(url: const u8[:], req_body: const u8[:], ctype: const u8[:],
-                   out: u8[>..]&, extra_hdrs: const u8[:] = "", timeout_ms: i32 = 5000) -> HttpResp, bool {
-    return http_request("PUT", url, req_body, ctype, out, extra_hdrs, timeout_ms);
+                   out: u8[>..]&, extra_hdrs: const u8[:] = "", timeout_ms: i32 = 5000,
+                   ca_file: const u8[:] = "") -> HttpResp, bool {
+    return http_request("PUT", url, req_body, ctype, out, extra_hdrs, timeout_ms, 5, ca_file);
 }
 
 inline fn http_patch(url: const u8[:], req_body: const u8[:], ctype: const u8[:],
-                     out: u8[>..]&, extra_hdrs: const u8[:] = "", timeout_ms: i32 = 5000) -> HttpResp, bool {
-    return http_request("PATCH", url, req_body, ctype, out, extra_hdrs, timeout_ms);
+                     out: u8[>..]&, extra_hdrs: const u8[:] = "", timeout_ms: i32 = 5000,
+                     ca_file: const u8[:] = "") -> HttpResp, bool {
+    return http_request("PATCH", url, req_body, ctype, out, extra_hdrs, timeout_ms, 5, ca_file);
 }
 
 inline fn http_delete(url: const u8[:], out: u8[>..]&, extra_hdrs: const u8[:] = "",
-                      timeout_ms: i32 = 5000) -> HttpResp, bool {
-    return http_request("DELETE", url, "", "", out, extra_hdrs, timeout_ms);
+                      timeout_ms: i32 = 5000, ca_file: const u8[:] = "") -> HttpResp, bool {
+    return http_request("DELETE", url, "", "", out, extra_hdrs, timeout_ms, 5, ca_file);
 }

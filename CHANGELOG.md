@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.1.1 — Shared Client TLS + Outbound HTTPS (`http/`)
+
+- **Shared Client TLS 1.2/1.3 (`src/shim/honk_sock_shim.c`)**: lazy runtime
+  `dlopen("libssl.so.3")` (fallback `1.1`) with zero compile-time `libssl-dev`
+  dependency and `0` bytes linked into non-client binaries (`examples/quickstart/app`
+  remains `184 KiB`). Enforces TLS 1.2+ minimum, RFC 6066 DNS-only SNI, OS CA
+  trust store or optional custom CA PEM, strict hostname/IP SAN verification
+  (`X509_VERIFY_PARAM_set1_host` / `set1_ip_asc`), strict TLS `close_notify`,
+  and non-blocking deadline timeouts (`0` ASan/UBSan/LSan findings).
+- **Outbound `https://` (`http/honk_http.goose`)**: `http_get`/`post`/`post_json`/
+  `put`/`patch`/`delete`/`head`/`http_request` now support `https://` with
+  optional trailing `ca_file` parameter (backward-compatible), preserving
+  scheme on relative redirects and stripping `Authorization`/`Cookie` across
+  host, port, or scheme changes.
+
 ## v1.1.0 — Full Backend Expansion (HTML, Passwords, Redis/Postgres/HTTP, WS Pub/Sub, Native TLS)
 
 - **Opt-in Native TLS 1.2/1.3 (`tls/`, HTTPS/1.1 & WSS)**:

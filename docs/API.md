@@ -185,13 +185,13 @@ helpers compile away completely so minimal binaries stay `~150 KiB`.
 | `pg.pg_query_json(sql, out)` / `pg.pg_query_json_params(sql, p, out)` / `pg.pg_query_one_json(sql, p, out)` | Typed OID JSON streaming (`bool`, `int2/4/8`, `float4/8`, `json/jsonb`, `NULL`, escaped text) |
 | `app.pg_json(pg, sql)` / `app.pg_json_params(pg, sql, p)` / `app.pg_json_one(pg, sql, p)` | Direct `200`/`404`/`500` JSON staging on `honk::Ctx&` |
 
-## Outbound HTTP/1.1 client (`http/honk_http`, TCP & Unix, zero external libs)
+## Outbound HTTP/1.1 + HTTPS client (`http/honk_http`, TCP/TLS/Unix, zero compile-time `-dev` libs)
 
 | Signature | Notes |
 |---|---|
-| `honk_http::http_get(url, out, extra_hdrs = "", timeout_ms = 5000) -> HttpResp, bool` | `GET` with Content-Length, `Transfer-Encoding: chunked`, EOF bodies, and redirect following (`max_redirects = 5`) |
-| `http_post` / `http_post_json` / `http_put` / `http_patch` / `http_delete` / `http_head` | Standard HTTP/1.1 methods (`POST` JSON sets `application/json`; `HEAD`/`204`/`304` zero-body) |
-| `http_request(method, url, body, ctype, out, extra_hdrs?, timeout_ms?, max_redirects?)` | Full control; strips `Authorization`/`Cookie` on cross-host redirects; rejects `https://` and CRLF smuggling |
+| `honk_http::http_get(url, out, extra_hdrs = "", timeout_ms = 5000, ca_file = "") -> HttpResp, bool` | `GET` over `http://` or `https://` (TLS 1.2/1.3 via runtime `libssl.so.3`, strict CA + hostname/IP SAN verification), `Content-Length`, `Transfer-Encoding: chunked`, EOF bodies, redirects (`max_redirects = 5`) |
+| `http_post` / `http_post_json` / `http_put` / `http_patch` / `http_delete` / `http_head` | Standard HTTP/1.1 + HTTPS methods (`POST` JSON sets `application/json`; `HEAD`/`204`/`304` zero-body; optional trailing `ca_file`) |
+| `http_request(method, url, body, ctype, out, extra_hdrs?, timeout_ms?, max_redirects?, ca_file?)` | Full control; strips `Authorization`/`Cookie` on cross-origin (host, port, or scheme) redirects; fails closed on untrusted/mismatched TLS certs and CRLF smuggling |
 | `http_unix(sock_path, method, target, body, ctype, out, extra_hdrs?, timeout_ms?)` | HTTP/1.1 over Unix domain socket (Docker daemon / local sidecar proxies) |
 | `resp.status`, `resp.body(out)`, `resp.header(out, name) -> val, bool`, `resp.error()` | Inspect status, body slice, case-insensitive headers, and error message |
 
