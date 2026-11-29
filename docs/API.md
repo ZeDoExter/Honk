@@ -5,7 +5,7 @@ All application-facing modules and functions. Honk ships `honk.goose` +
 and `gzip/`, and opt-in pure-Goose submodules under `src/honk_*/`):
 
 ```goose
-import honk from "ZeDoExter/Honk@v1.0.1";   // or relative "../Honk"
+import honk from "ZeDoExter/Honk@v1.1.0";   // or relative "../Honk"
 import honk.src.honk_auth.honk_auth;        // opt-in: JWT (HS256) + signed cookies
 import honk.src.honk_pw.honk_pw;            // opt-in: Argon2id / scrypt / PBKDF2 password hashing
 import honk.src.honk_ws.honk_ws;            // opt-in: RFC 6455 WebSockets

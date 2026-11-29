@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v1.1.0 — Full Backend Expansion (HTML, Passwords, Redis/Postgres/HTTP, WS Pub/Sub, Native TLS)
 
 - **Opt-in Native TLS 1.2/1.3 (`tls/`, HTTPS/1.1 & WSS)**:
   `honk_tls::listen_tls`, `listen_tls_workers`, `listen_tls_at`, and `tls_init`

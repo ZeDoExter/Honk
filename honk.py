@@ -189,7 +189,7 @@ def cmd_setup(_args):
     return cmd_doctor([])
 
 
-HONK_GIT_SOURCE = "ZeDoExter/Honk@v1.0.1"
+HONK_GIT_SOURCE = "ZeDoExter/Honk@v1.1.0"
 
 SCAFFOLD_MAIN = '''// {name} -- a Honk application (no .build file needed).
 //

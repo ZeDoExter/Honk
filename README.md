@@ -15,7 +15,7 @@ curl http://127.0.0.1:18080/               # Hello from my-api!
 A complete Hello World is **4 lines of Goose** (no `.build` file needed):
 
 ```goose
-import honk from "ZeDoExter/Honk@v1.0.1";
+import honk from "ZeDoExter/Honk@v1.1.0";
 fn main() {
     honk::listen(18080) { app => app.get("/", "Hello, World!"); };
 }
@@ -25,7 +25,7 @@ Static routes, `:params`, `*` wildcards, and streaming JSON in **9 lines** —
 with automatic `404` / `405` handling and zero closure allocations:
 
 ```goose
-import honk from "ZeDoExter/Honk@v1.0.1";
+import honk from "ZeDoExter/Honk@v1.1.0";
 fn main() {
     honk::listen(18080) { app =>
         app.get("/health", "ok");
@@ -70,7 +70,7 @@ How it gets there:
 
 ```sh
 ./honk test                                # everything: 900k turns + suites + ASan
-./honk new my-api --git                    # standalone repo pinned to ZeDoExter/Honk@v1.0.1
+./honk new my-api --git                    # standalone repo pinned to ZeDoExter/Honk@v1.1.0
 ./honk build my-api --release              # -> my-api/dist/main, zero dependencies
 ./my-api/dist/main 8080                    # single worker (SIGINT/SIGTERM drains cleanly)
 HONK_WORKERS=auto ./my-api/dist/main 8080  # scale across all available CPU cores
@@ -150,7 +150,7 @@ no pre-serialized literals, no strawman configs.
 
 **Today**:
 
-- **CLI & packaging**: `./honk` CLI (`setup`/`doctor`/`new [--git]`/`dev`/`build`/`test`, `ccache`-accelerated C compiles), zero-sidecar root package (`import honk from "ZeDoExter/Honk@v1.0.1";`), Docker + GitHub Actions CI.
+- **CLI & packaging**: `./honk` CLI (`setup`/`doctor`/`new [--git]`/`dev`/`build`/`test`, `ccache`-accelerated C compiles), zero-sidecar root package (`import honk from "ZeDoExter/Honk@v1.1.0";`), Docker + GitHub Actions CI.
 - **Routing & lifecycle**: `honk::listen`, unified zero-copy pattern routing (`get`/`post`/`put`/`patch`/`delete`/`options`/`all`, nestable `app.group("/api")`, up to 8 named `:params` + `param_dec` + suffixes like `/todos/:id/toggle`, `/*` `app.tail`, typed `*_int` routes, automatic `404`/`405`), `app.cors()` / `app.cors_cfg()` (origin allowlist + `Vary: Origin`), `app.bearer()`, `app.rate_limit()` / `rate_limit_key()`, `app.json_errors()`, `app.server_timing()`, `app.request_id()`, single-write NDJSON `app.access_log()`, `app.after()`.
 - **JSON, forms, & streaming**: nested `app.json` / `app.json_list` streaming (`j.set`, `j.obj`, `j.arr`) + field-named `require_*` validators (string, int, float, bool), URL-encoded forms (`app.form`, `require_form`) + zero-copy RFC 7578 `multipart/form-data` uploads (`app.multipart_file`, `each_part`), inbound `Transfer-Encoding: chunked` decoding (`CL+TE` smuggling defense), outbound chunked streaming (`app.stream`) + Server-Sent Events (`app.sse`).
 - **Static & media delivery**: kernel-`sendfile` `static_dir` / `static_dir_cached` / `static_file` + single-binary compile-time `app.embed` (`embed_file`), `ETag`/`304`, `Last-Modified`/`If-Modified-Since`, single-range `Range` (`206`/`416`) + `If-Range`, and zero-CPU precompressed `.br`/`.gz` sidecars.
