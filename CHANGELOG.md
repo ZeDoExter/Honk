@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.3.1 — HTTP/2 Pre-`END_STREAM` Flow-Control Fix
+
+- **HTTP/2 stream `WINDOW_UPDATE` fix (`src/shim/honk_h2.c`)**: preserve
+  per-stream `WINDOW_UPDATE` increments received while a request stream is still
+  uploading (before `END_STREAM`), fixing 80 KiB+ POST stalls with `curl 8.18+`
+  / `nghttp2 1.68+` (`SETTINGS_INITIAL_WINDOW_SIZE=65536`); added `int64_t`
+  RFC 9113 §6.9.2 window-overflow checks, deferred-body `END_STREAM` ordering
+  guard, and a raw RFC 9113 regression test in `test/test_tls.py`.
+
 ## v1.3.0 — Opt-in Native HTTP/2 (`h2` ALPN over `tls/`)
 
 - **Native HTTP/2 server (`src/shim/honk_h2.{h,c}` + `src/shim/honk_tls_shim.c`)**:

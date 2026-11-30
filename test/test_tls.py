@@ -188,6 +188,51 @@ def run_h2_tests(port, cert):
         assert bytes(bodies[5]) == b"h2-mux-body", bodies[5]
         s.sendall(h2_frame(0x07, 0x00, 0, struct.pack("!II", 0, 0)))  # clean GOAWAY
 
+    # B2. Pre-END_STREAM WINDOW_UPDATE on open upload stream (curl 8.18+ behavior):
+    #     client advertises 64 KiB INITIAL_WINDOW_SIZE, enlarges stream 1 window before
+    #     sending final DATA(END_STREAM), then expects full 80 KiB echo with no extra WU.
+    raw_wu = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+    with h2ctx.wrap_socket(raw_wu, server_hostname="localhost") as sw:
+        sw.settimeout(5.0)
+        assert sw.selected_alpn_protocol() == "h2"
+        payload80 = b"W" * 81920
+        h_post = bytes([0x83, 0x87, 0x41, 9]) + b"localhost" + bytes([0x04, 5]) + b"/echo"
+        sw.sendall(
+            b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+            + h2_frame(0x04, 0x00, 0, struct.pack("!HI", 4, 65536))          # INITIAL_WINDOW_SIZE=65536
+            + h2_frame(0x08, 0x00, 0, struct.pack("!I", 1048576))           # conn window += 1 MiB
+            + h2_frame(0x01, 0x04, 1, h_post)                               # POST /echo (END_HEADERS only)
+            + h2_frame(0x08, 0x00, 1, struct.pack("!I", 1048576))           # stream 1 WU BEFORE END_STREAM!
+            + h2_frame(0x00, 0x00, 1, payload80[:16384])
+            + h2_frame(0x00, 0x00, 1, payload80[16384:32768])
+            + h2_frame(0x00, 0x00, 1, payload80[32768:49152])
+            + h2_frame(0x00, 0x00, 1, payload80[49152:65535])
+        )
+        win0 = win1 = 0
+        while win0 < 16385 or win1 < 16385:
+            ft, fl, sid, pay = h2_read_frame(sw)
+            if ft == 0x04 and not (fl & 0x01):
+                sw.sendall(h2_frame(0x04, 0x01, 0))
+            elif ft == 0x08:
+                inc = struct.unpack("!I", pay)[0] & 0x7fffffff
+                if sid == 0:
+                    win0 += inc
+                elif sid == 1:
+                    win1 += inc
+        sw.sendall(
+            h2_frame(0x00, 0x00, 1, payload80[65535:81919])
+            + h2_frame(0x00, 0x01, 1, payload80[81919:])
+        )
+        echo_body = bytearray()
+        while True:
+            ft, fl, sid, pay = h2_read_frame(sw)
+            if ft == 0x00 and sid == 1:
+                echo_body.extend(pay)
+                if fl & 0x01:
+                    break
+        assert bytes(echo_body) == payload80, f"pre-END_STREAM WU echo len={len(echo_body)}"
+        sw.sendall(h2_frame(0x07, 0x00, 0, struct.pack("!II", 0, 0)))
+
     # C. Malformed HTTP/2 preface fails closed with GOAWAY(PROTOCOL_ERROR)
     raw_bad = socket.create_connection(("127.0.0.1", port), timeout=5.0)
     with h2ctx.wrap_socket(raw_bad, server_hostname="localhost") as sb:

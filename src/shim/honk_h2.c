@@ -441,6 +441,7 @@ typedef struct {
     int has_host;
     int has_cl;
     int has_cookie;
+    int64_t peer_window_delta;
     char method[16];
     h2_buf_t hdr_block;
     h2_buf_t path;
@@ -608,7 +609,7 @@ static void h2_resp_reset(h2_resp_t *r) {
     memset(r, 0, sizeof(*r));
 }
 
-static h2_resp_t *h2_resp_enqueue(honk_h2_conn_t *h2, uint32_t sid, int is_head) {
+static h2_resp_t *h2_resp_enqueue(honk_h2_conn_t *h2, uint32_t sid, int is_head, int64_t win_delta) {
     if (h2->resp_count >= H2_MAX_PENDING_RESPS) return NULL;
     int idx = (h2->resp_head + h2->resp_count) % H2_MAX_PENDING_RESPS;
     h2_resp_t *r = &h2->resps[idx];
@@ -616,7 +617,7 @@ static h2_resp_t *h2_resp_enqueue(honk_h2_conn_t *h2, uint32_t sid, int is_head)
     r->stream_id = sid;
     r->is_head = is_head;
     r->content_length = -1;
-    r->peer_window = h2->peer_initial_window;
+    r->peer_window = (int32_t)((int64_t)h2->peer_initial_window + win_delta);
     h2->resp_count++;
     return r;
 }
@@ -809,7 +810,7 @@ static int h2_decode_headers(honk_h2_conn_t *h2, h2_stream_t *s) {
 }
 
 static int h2_finalize_stream_request(honk_h2_conn_t *h2, h2_stream_t *s) {
-    if (!h2_resp_enqueue(h2, s->id, s->is_head)) {
+    if (!h2_resp_enqueue(h2, s->id, s->is_head, s->peer_window_delta)) {
         h2_send_rst(h2, s->id, H2_ERR_ENHANCE_YOUR_CALM);
         h2_stream_reset(s);
         return 0;
@@ -894,12 +895,24 @@ static int h2_process_rx(honk_h2_conn_t *h2) {
                 uint32_t val = rd_be32(pay + i + 2);
                 if (id == 4) { /* SETTINGS_INITIAL_WINDOW_SIZE */
                     if (val > 0x7fffffffu) { h2_send_goaway(h2, H2_ERR_FLOW_CONTROL_ERROR); return -1; }
-                    int32_t delta = (int32_t)val - h2->peer_initial_window;
-                    h2->peer_initial_window = (int32_t)val;
+                    int64_t delta = (int64_t)val - (int64_t)h2->peer_initial_window;
+                    for (int i = 0; i < h2->max_streams; i++) {
+                        if (h2->streams[i].active &&
+                            (int64_t)val + h2->streams[i].peer_window_delta > 0x7fffffffLL) {
+                            h2_send_goaway(h2, H2_ERR_FLOW_CONTROL_ERROR);
+                            return -1;
+                        }
+                    }
                     for (int k = 0; k < h2->resp_count; k++) {
                         int ridx = (h2->resp_head + k) % H2_MAX_PENDING_RESPS;
-                        h2->resps[ridx].peer_window += delta;
+                        int64_t nw = (int64_t)h2->resps[ridx].peer_window + delta;
+                        if (nw > 0x7fffffffLL) {
+                            h2_send_goaway(h2, H2_ERR_FLOW_CONTROL_ERROR);
+                            return -1;
+                        }
+                        h2->resps[ridx].peer_window = (int32_t)nw;
                     }
+                    h2->peer_initial_window = (int32_t)val;
                 } else if (id == 5) { /* SETTINGS_MAX_FRAME_SIZE */
                     if (val < 16384 || val > 16777215) {
                         h2_send_goaway(h2, H2_ERR_PROTOCOL_ERROR);
@@ -929,16 +942,27 @@ static int h2_process_rx(honk_h2_conn_t *h2) {
                 }
                 h2->peer_conn_window += (int32_t)inc;
             } else {
-                for (int k = 0; k < h2->resp_count; k++) {
-                    int ridx = (h2->resp_head + k) % H2_MAX_PENDING_RESPS;
-                    if (h2->resps[ridx].stream_id == sid) {
-                        if ((int64_t)h2->resps[ridx].peer_window + (int64_t)inc > 0x7fffffffLL) {
-                            h2_send_rst(h2, sid, H2_ERR_FLOW_CONTROL_ERROR);
-                            h2->resps[ridx].cancelled = 1;
-                        } else {
-                            h2->resps[ridx].peer_window += (int32_t)inc;
+                h2_stream_t *s = h2_stream_find(h2, sid);
+                if (s) {
+                    /* Client may grow a stream's receive window before END_STREAM (e.g. curl 8.18+). */
+                    if ((int64_t)h2->peer_initial_window + s->peer_window_delta + (int64_t)inc > 0x7fffffffLL) {
+                        h2_send_rst(h2, sid, H2_ERR_FLOW_CONTROL_ERROR);
+                        h2_stream_reset(s);
+                    } else {
+                        s->peer_window_delta += (int64_t)inc;
+                    }
+                } else {
+                    for (int k = 0; k < h2->resp_count; k++) {
+                        int ridx = (h2->resp_head + k) % H2_MAX_PENDING_RESPS;
+                        if (h2->resps[ridx].stream_id == sid) {
+                            if ((int64_t)h2->resps[ridx].peer_window + (int64_t)inc > 0x7fffffffLL) {
+                                h2_send_rst(h2, sid, H2_ERR_FLOW_CONTROL_ERROR);
+                                h2->resps[ridx].cancelled = 1;
+                            } else {
+                                h2->resps[ridx].peer_window += (int32_t)inc;
+                            }
+                            break;
                         }
-                        break;
                     }
                 }
             }
@@ -1123,7 +1147,7 @@ static int h2_emit_body_chunk(honk_h2_conn_t *h2, h2_resp_t *r,
     }
     if (off < blen) {
         if (h2_buf_append(&r->deferred_body, body + off, blen - off) < 0) return -1;
-    } else if (is_final && blen == 0) {
+    } else if (is_final && blen == 0 && r->deferred_body.len == 0) {
         if (h2_emit_frame(h2, H2_FT_DATA, H2_FL_END_STREAM, r->stream_id, NULL, 0) < 0) return -1;
     }
     if (is_final) r->deferred_fin = 1;
