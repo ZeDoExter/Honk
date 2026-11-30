@@ -207,3 +207,13 @@ helpers compile away completely so minimal binaries stay `~150 KiB`.
 | `honk_tls::listen_tls_workers(port, n, cert_pem, key_pem) { app => … };` | Explicit multi-worker HTTPS/1.1 + WSS (`0` = auto CPUs, `1..64`) |
 | `honk_tls::listen_tls_at(bind_spec, port, cert_pem, key_pem) { app => … };` | Explicit bind (`"127.0.0.1"`, `"::"`, `"v6only:::"`) + HTTPS/1.1 |
 | `honk_tls::tls_init(cert_pem, key_pem) -> bool` | Low-level per-worker TLS hook attach (call after `fork()` / `workers()`, before `serve()`) |
+
+## Observability — Prometheus `/metrics` & W3C `traceparent` (`import honk.src.honk_metrics.honk_metrics;`)
+
+| Signature | Notes |
+|---|---|
+| `honk::metrics_new() -> Metrics` | Zero-alloc per-worker request status counters + 13-bucket latency histogram |
+| `m.metrics_begin(app)` / `m.metrics_record(app)` | Start monotonic timer and record finalized status + latency inside `app.after() { ... }` |
+| `m.metrics_render(out, prefix = "honk")` / `app.metrics_endpoint(m, prefix = "honk")` | Stream Prometheus text `0.0.4` (`_requests_total`, `_request_duration_seconds`, `_active_connections`) directly into `app.res` |
+| `honk::parse_traceparent(hdr) -> trace_id, parent_id, flags, ok` | Strict W3C Trace Context Level 1 parser (rejects version `ff`, uppercase, all-zero IDs) |
+| `app.trace_id()` / `app.traceparent_next(out)` / `app.propagate_trace()` | Extract or CSPRNG-generate W3C `trace-id`, build child `traceparent` for outbound microservice calls, or attach response header |

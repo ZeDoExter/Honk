@@ -602,3 +602,25 @@ Use `listen_tls_workers(8443, 0, cert, key)` or `$HONK_WORKERS=auto` for
 multi-core HTTPS (workers fork *before* OpenSSL init so each process has an
 isolated `SSL_CTX` and DRBG). For ACME auto-certs and HTTP/2/3, placing Caddy
 or nginx in front of plain HTTP Honk remains supported and recommended.
+
+## Observability — Prometheus `/metrics` & W3C `traceparent` (`honk_metrics`)
+
+Import `honk.src.honk_metrics.honk_metrics;` for zero-dependency Prometheus
+text `0.0.4` scraping and W3C distributed trace propagation (`0` bytes unless
+imported):
+
+```goose
+import honk from "ZeDoExter/Honk@v1.1.0";
+import honk.src.honk_metrics.honk_metrics;
+
+fn main() {
+    var m = honk::metrics_new();
+    honk::listen(18080) { app =>
+        m.metrics_begin(app);
+        app.propagate_trace();
+        app.get("/metrics") { app.metrics_endpoint(m, "orders"); };
+        app.get("/ping") { app.ok(app.trace_id()); };
+        app.after() { m.metrics_record(app); };
+    };
+}
+```

@@ -1,5 +1,21 @@
 # Changelog
 
+## v1.2.0 — Microservice Observability (Prometheus `/metrics` & W3C `traceparent`)
+
+- **Opt-in pure-Goose `src/honk_metrics/honk_metrics.goose`**: `0` C deps, `0`
+  per-request heap allocations, `0` bytes compiled unless imported
+  (`examples/quickstart/app` unchanged at `184.0 KiB`).
+  - **Prometheus text exposition `0.0.4`**: `honk::metrics_new()`,
+    `m.metrics_begin(app)`, `m.metrics_record(app)`, `m.metrics_render(out, prefix)`,
+    and `app.metrics_endpoint(m, prefix)` expose per-status-class request
+    counters (`2xx`/`3xx`/`4xx`/`5xx`), 13-bucket latency histogram
+    (`0.5ms..5s` + `+Inf`) using existing `CLOCK_MONOTONIC` `honk_now_ns`, and
+    `active_connections` gauge (`honk_active_conns`).
+  - **W3C Trace Context (`traceparent` Level 1)**: strict zero-copy
+    `honk::parse_traceparent(hdr)` (rejects version `ff`, uppercase, all-zero
+    IDs), `app.trace_id()`, `app.traceparent_next(out)`, and
+    `app.propagate_trace()` with OS CSPRNG trace/span ID generation.
+
 ## v1.1.4 — Resilient `postgres/` & `redis/` (Auto-Reconnect & `pg_ping`)
 
 - **Liveness check (`src/shim/honk_sock_shim.c`)**: added non-blocking

@@ -7,6 +7,7 @@ import honk from "..";
 import honk.src.honk_test.honk_test;
 import honk.src.honk_html.honk_html;
 import honk.src.honk_pw.honk_pw;
+import honk.src.honk_metrics.honk_metrics;
 
 fn hex_encode(bytes: const u8[:], out: u8[>..]&) -> const u8[:] {
     let hx = "0123456789abcdef";
@@ -274,9 +275,84 @@ fn verify_password_hashing(t: honk::Tester&) {
     assert(t.status == 200 && honk::pw_verify("hunter2", t.body()) && !honk::pw_verify("hunter3", t.body()));
 }
 
+fn verify_metrics_and_trace(t: honk::Tester&) {
+    // 1. W3C traceparent parser: valid, uppercase reject, version ff reject, all-zero reject
+    let tid, pid, fl, ok = honk::parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01");
+    assert(ok && tid == "4bf92f3577b34da6a3ce929d0e0e4736" && pid == "00f067aa0ba902b7" && fl == 1);
+
+    let _, _, _, bad_ver = honk::parse_traceparent("ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01");
+    assert(!bad_ver);
+    let _, _, _, bad_up = honk::parse_traceparent("00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01");
+    assert(!bad_up);
+    let _, _, _, bad_zt = honk::parse_traceparent("00-00000000000000000000000000000000-00f067aa0ba902b7-01");
+    assert(!bad_zt);
+    let _, _, _, bad_zp = honk::parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01");
+    assert(!bad_zp);
+    let _, _, _, bad_len = honk::parse_traceparent("00-short-01");
+    assert(!bad_len);
+
+    // 2. app.trace_id() + app.propagate_trace() (incoming preserved + fresh generated)
+    t.req("GET", "/trace", "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\n", "") { app =>
+        let child = app.propagate_trace();
+        app.ok(app.trace_id());
+        let _ = child;
+    };
+    assert(t.status == 200 && t.body() == "4bf92f3577b34da6a3ce929d0e0e4736");
+    let tp_out, has_tp = t.header("traceparent");
+    assert(has_tp);
+    let otid, opid, ofl, ook = honk::parse_traceparent(tp_out);
+    assert(ook && otid == "4bf92f3577b34da6a3ce929d0e0e4736" && opid != "00f067aa0ba902b7" && ofl == 1);
+
+    // Absent traceparent generates valid non-zero 32-hex trace_id
+    t.get("/trace-gen") { app =>
+        let child = app.propagate_trace();
+        app.ok(child);
+    };
+    let gtid, gpid, gfl, gok = honk::parse_traceparent(t.body());
+    assert(t.status == 200 && gok && gtid.len == 32 && gpid.len == 16 && gfl == 1);
+
+    // 3. Prometheus 0.0.4 counters, cumulative histogram buckets, sum, count, and /metrics endpoint
+    var m = honk::metrics_new();
+    m.metrics_record_raw(200, 400000);       // 0.4ms -> bucket <= 0.0005
+    m.metrics_record_raw(201, 2000000);      // 2ms   -> bucket <= 0.005
+    m.metrics_record_raw(302, 15000000);     // 15ms  -> bucket <= 0.025
+    m.metrics_record_raw(404, 150000000);    // 150ms -> bucket <= 0.25
+    m.metrics_record_raw(503, 6000000000);   // 6s    -> bucket +Inf
+
+    t.get("/metrics") { app =>
+        app.metrics_endpoint(m, "orders");
+    };
+    assert(t.status == 200 && t.ctype() == "text/plain; version=0.0.4; charset=utf-8");
+    let body = t.body();
+    assert(has_sub(body, "orders_requests_total{status_class=\"2xx\"} 2\n"));
+    assert(has_sub(body, "orders_requests_total{status_class=\"3xx\"} 1\n"));
+    assert(has_sub(body, "orders_requests_total{status_class=\"4xx\"} 1\n"));
+    assert(has_sub(body, "orders_requests_total{status_class=\"5xx\"} 1\n"));
+    assert(has_sub(body, "orders_request_duration_seconds_bucket{le=\"0.0005\"} 1\n"));
+    assert(has_sub(body, "orders_request_duration_seconds_bucket{le=\"0.001\"} 1\n"));
+    assert(has_sub(body, "orders_request_duration_seconds_bucket{le=\"0.005\"} 2\n"));
+    assert(has_sub(body, "orders_request_duration_seconds_bucket{le=\"0.025\"} 3\n"));
+    assert(has_sub(body, "orders_request_duration_seconds_bucket{le=\"0.25\"} 4\n"));
+    assert(has_sub(body, "orders_request_duration_seconds_bucket{le=\"5\"} 4\n"));
+    assert(has_sub(body, "orders_request_duration_seconds_bucket{le=\"+Inf\"} 5\n"));
+    assert(has_sub(body, "orders_request_duration_seconds_sum 6.167400000\n"));
+    assert(has_sub(body, "orders_request_duration_seconds_count 5\n"));
+    assert(has_sub(body, "orders_active_connections 0\n"));
+
+    // 4. Live route hook: metrics_begin + app.after() { m.metrics_record(app); }
+    var m2 = honk::metrics_new();
+    t.get("/work") { app =>
+        m2.metrics_begin(app);
+        app.get("/work", "done");
+        app.after() { m2.metrics_record(app); };
+    };
+    assert(t.status == 200 && m2.req_2xx == 1 && m2.dur_count == 1);
+}
+
 fn main() {
     var t = honk::tester();
     verify_html_builder(t);
     verify_password_hashing(t);
-    print("ALL HONK_HTML + HONK_PW UNIT TESTS PASSED");
+    verify_metrics_and_trace(t);
+    print("ALL HONK_HTML + HONK_PW + HONK_METRICS UNIT TESTS PASSED");
 }
