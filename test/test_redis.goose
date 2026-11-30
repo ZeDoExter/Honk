@@ -167,5 +167,30 @@ fn main() {
     assert(!tbad_ok);
     rt_bad.redis_close();
 
+    // 8. redis_connect_url() (redis:// & rediss:// with ACL user, password, %XX decode, and /db)
+    var rurl_tls: u8[>..] = [];
+    rurl_tls.append("rediss://admin:s3cr3%74@127.0.0.1:");
+    rurl_tls.append(a[3]);
+    rurl_tls.append("/4");
+    var rtu, rtu_ok = honk_redis::redis_connect_url(rurl_tls[..], 3000, ca_pem);
+    assert(rtu_ok && rtu.ping());
+    let rust, rust_ok = rtu.get("__state__", out);
+    assert(rust_ok && rust == "auth=1|db=4");
+    rtu.redis_close();
+
+    var rurl_tcp: u8[>..] = [];
+    rurl_tcp.append("redis://:s3cr3t@127.0.0.1:");
+    rurl_tcp.append(a[1]);
+    rurl_tcp.append("/2");
+    var rtp, rtp_ok = honk_redis::redis_connect_url(rurl_tcp[..], 3000);
+    assert(rtp_ok && rtp.ping());
+    let rpst, rpst_ok = rtp.get("__state__", out);
+    assert(rpst_ok && rpst == "auth=1|db=2");
+    rtp.redis_close();
+
+    var rbad_u, rbad_uok = honk_redis::redis_connect_url("http://127.0.0.1:6379/0");
+    assert(!rbad_uok);
+    rbad_u.redis_close();
+
     print("ALL REDIS RESP2 + TLS CLIENT TESTS PASSED");
 }

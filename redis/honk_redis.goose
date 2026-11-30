@@ -131,6 +131,157 @@ fn redis_connect_tls(host: const u8[:], port: i32 = 6379, ca_file: const u8[:] =
     return r, ok;
 }
 
+fn rd_hex_nibble(ch: u8) -> i32 {
+    if ch >= '0' && ch <= '9' { return ch - '0'; }
+    if ch >= 'a' && ch <= 'f' { return ch - 'a' + 10; }
+    if ch >= 'A' && ch <= 'F' { return ch - 'A' + 10; }
+    return -1;
+}
+
+fn rd_pct_decode(s: const u8[:], out: u8[>..]&) -> const u8[:] {
+    let start = out.len;
+    var i: i64 = 0;
+    while i < s.len {
+        if s[i] == '%' && i + 2 < s.len {
+            let hi = rd_hex_nibble(s[i + 1]);
+            let lo = rd_hex_nibble(s[i + 2]);
+            if hi >= 0 && lo >= 0 {
+                out.push(((hi << 4) | lo) as! u8);
+                i = i + 3;
+                continue;
+            }
+        }
+        out.push(s[i]);
+        i++;
+    }
+    return out[start..];
+}
+
+// Connect to Redis using a standard URI (`redis://` or `rediss://`):
+//   `rediss://default:secret@my-redis.upstash.io:6379/0`
+// Automatically runs `AUTH` (or ACL `AUTH user pass`) and `SELECT db` when present,
+// and stores them so `redis_reconnect()` replays them cleanly.
+fn redis_connect_url(url: const u8[:], timeout_ms: i32 = 3000,
+                     ca_file: const u8[:] = "") -> Redis, bool {
+    var empty = rd_empty(timeout_ms, 6379, false, false);
+    var use_tls = false;
+    var pos: i64 = 0;
+    if url.len > 9 && url[..9] == "rediss://" {
+        use_tls = true;
+        pos = 9;
+    } else if url.len > 8 && url[..8] == "redis://" {
+        pos = 8;
+    } else {
+        return empty, false;
+    }
+
+    // Strip optional `?query` and `#fragment`.
+    var end = url.len;
+    var k = pos;
+    while k < url.len {
+        if url[k] == '?' || url[k] == '#' { end = k; break; }
+        k++;
+    }
+    var slash = end;
+    k = pos;
+    while k < end {
+        if url[k] == '/' { slash = k; break; }
+        k++;
+    }
+    let authority = url[pos..slash];
+    let db_str = if slash + 1 <= end { url[slash + 1 .. end] } else { "" };
+
+    var at: i64 = -1;
+    k = 0;
+    while k < authority.len {
+        if authority[k] == '@' { at = k; }
+        k++;
+    }
+    var raw_user = url[..0];
+    var raw_pw = url[..0];
+    var has_pw = false;
+    let hostport = if at >= 0 { authority[at + 1 ..] } else { authority };
+    if at >= 0 {
+        let userinfo = authority[..at];
+        var ucol: i64 = -1;
+        for ch, idx in userinfo {
+            if ch == ':' { ucol = idx; break; }
+        }
+        if ucol >= 0 {
+            raw_user = userinfo[..ucol];
+            raw_pw = userinfo[ucol + 1 ..];
+            has_pw = raw_pw.len > 0;
+        } else if userinfo.len > 0 {
+            raw_pw = userinfo;
+            has_pw = true;
+        }
+    }
+
+    var host = url[..0];
+    var port: i32 = 6379;
+    if hostport.len == 0 { return empty, false; }
+    if hostport[0] == '[' {
+        var rb: i64 = 1;
+        while rb < hostport.len && hostport[rb] != ']' { rb++; }
+        if rb >= hostport.len || rb <= 1 { return empty, false; }
+        host = hostport[1..rb];
+        if rb + 1 < hostport.len {
+            if hostport[rb + 1] != ':' { return empty, false; }
+            let pv, pok = parse_int(hostport[rb + 2 ..]);
+            if !pok || pv < 1 || pv > 65535 { return empty, false; }
+            port = pv as! i32;
+        }
+    } else {
+        var col: i64 = -1;
+        for ch, idx in hostport {
+            if ch == ':' { col = idx; break; }
+        }
+        if col >= 0 {
+            host = hostport[..col];
+            if col + 1 < hostport.len {
+                let pv, pok = parse_int(hostport[col + 1 ..]);
+                if !pok || pv < 1 || pv > 65535 { return empty, false; }
+                port = pv as! i32;
+            }
+        } else {
+            host = hostport;
+        }
+    }
+    if host.len == 0 { return empty, false; }
+
+    var db_num: i64 = -1;
+    if db_str.len > 0 {
+        let dv, dok = parse_int(db_str);
+        if !dok || dv < 0 { return empty, false; }
+        db_num = dv;
+    }
+
+    var r = rd_empty(timeout_ms, port, use_tls, use_tls);
+    r.host_len = rd_copy_cfg(r.host_buf[..], host);
+    r.ca_len = rd_copy_cfg(r.ca_buf[..], ca_file);
+    if !rd_dial_raw(r) { return r, false; }
+
+    var dec: u8[>..] = [];
+    if has_pw {
+        let u_off = dec.len;
+        let us = rd_pct_decode(raw_user, dec);
+        let u_len = us.len;
+        let p_off = dec.len;
+        let ps = rd_pct_decode(raw_pw, dec);
+        let p_len = ps.len;
+        let aok = if u_len > 0 {
+            auth_user(r, dec[u_off .. u_off + u_len], dec[p_off .. p_off + p_len])
+        } else {
+            auth(r, dec[p_off .. p_off + p_len])
+        };
+        if !aok { redis_close(r); return r, false; }
+    }
+    if db_num >= 0 {
+        if !select_db(r, db_num) { redis_close(r); return r, false; }
+    }
+    return r, true;
+}
+
 // Connect to Redis over TCP (`"127.0.0.1"`, 6379), TLS (`"rediss://host"`, 6379),
 // or Unix socket (`"unix:/var/run/redis/redis.sock"`, 0).
 fn redis_connect(host: const u8[:], port: i32 = 6379, timeout_ms: i32 = 3000,

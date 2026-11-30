@@ -527,6 +527,227 @@ inline fn pg_connect_tls(host: const u8[:], port: i32, user: const u8[:], passwo
     return pg_connect(host, port, user, password, database, timeout_ms, "verify-full", ca_file);
 }
 
+fn pg_hex_nibble(ch: u8) -> i32 {
+    if ch >= '0' && ch <= '9' { return ch - '0'; }
+    if ch >= 'a' && ch <= 'f' { return ch - 'a' + 10; }
+    if ch >= 'A' && ch <= 'F' { return ch - 'A' + 10; }
+    return -1;
+}
+
+fn pg_pct_decode(s: const u8[:], out: u8[>..]&) -> const u8[:] {
+    let start = out.len;
+    var i: i64 = 0;
+    while i < s.len {
+        if s[i] == '%' && i + 2 < s.len {
+            let hi = pg_hex_nibble(s[i + 1]);
+            let lo = pg_hex_nibble(s[i + 2]);
+            if hi >= 0 && lo >= 0 {
+                out.push(((hi << 4) | lo) as! u8);
+                i = i + 3;
+                continue;
+            }
+        }
+        out.push(s[i]);
+        i++;
+    }
+    return out[start..];
+}
+
+// Connect using a standard PostgreSQL URI (`postgres://` or `postgresql://`):
+//   `postgresql://user:pass@host:5432/dbname?sslmode=verify-full`
+// Percent-decodes user/password/database, supports IPv6 `[::1]`, honors
+// `?sslmode=` (`disable`/`require`/`verify-full`/`verify-ca`/`prefer`) and
+// `?sslrootcert=` (unless `ca_file` is explicitly passed).
+fn pg_connect_url(url: const u8[:], timeout_ms: i32 = 5000, ca_file: const u8[:] = "") -> Pg, bool {
+    var err_pg = Pg {
+        fd: -1, tls: 0, timeout_ms: timeout_ms, port: 5432, ssl_mode: 0,
+        rx: [0; 4096], rx_pos: 0, rx_len: 0,
+        err_buf: [0; 256], err_len: 0,
+        host_buf: [0; 256], host_len: 0,
+        user_buf: [0; 128], user_len: 0,
+        pw_buf: [0; 128], pw_len: 0,
+        db_buf: [0; 128], db_len: 0,
+        ca_buf: [0; 256], ca_len: 0,
+    };
+    var pos: i64 = 0;
+    if url.len > 13 && url[..13] == "postgresql://" {
+        pos = 13;
+    } else if url.len > 11 && url[..11] == "postgres://" {
+        pos = 11;
+    } else {
+        pg_set_err(err_pg, "url must start with postgres:// or postgresql://");
+        return err_pg, false;
+    }
+
+    // Split optional `?query` and `#fragment`.
+    var end = url.len;
+    var q_start: i64 = -1;
+    var k = pos;
+    while k < url.len {
+        if url[k] == '#' { end = k; break; }
+        if url[k] == '?' && q_start < 0 { q_start = k; }
+        k++;
+    }
+    let auth_path_end = if q_start >= 0 { q_start } else { end };
+
+    // Split authority vs `/database`.
+    var slash: i64 = auth_path_end;
+    k = pos;
+    while k < auth_path_end {
+        if url[k] == '/' { slash = k; break; }
+        k++;
+    }
+    let authority = url[pos..slash];
+    let raw_db = if slash + 1 <= auth_path_end { url[slash + 1 .. auth_path_end] } else { "" };
+
+    // Split optional `user[:pass]@host[:port]` on LAST '@' inside authority.
+    var at: i64 = -1;
+    k = 0;
+    while k < authority.len {
+        if authority[k] == '@' { at = k; }
+        k++;
+    }
+    var raw_user = url[..0];
+    var raw_pw = url[..0];
+    let hostport = if at >= 0 { authority[at + 1 ..] } else { authority };
+    if at >= 0 {
+        let userinfo = authority[..at];
+        var ucol: i64 = -1;
+        for ch, idx in userinfo {
+            if ch == ':' { ucol = idx; break; }
+        }
+        if ucol >= 0 {
+            raw_user = userinfo[..ucol];
+            raw_pw = userinfo[ucol + 1 ..];
+        } else {
+            raw_user = userinfo;
+        }
+    }
+
+    // Parse host[:port] (supporting bracketed IPv6 `[::1]:5432`).
+    var host = url[..0];
+    var port: i32 = 5432;
+    if hostport.len == 0 {
+        pg_set_err(err_pg, "empty host in postgres url");
+        return err_pg, false;
+    }
+    if hostport[0] == '[' {
+        var rb: i64 = 1;
+        while rb < hostport.len && hostport[rb] != ']' { rb++; }
+        if rb >= hostport.len || rb <= 1 {
+            pg_set_err(err_pg, "invalid ipv6 host in postgres url");
+            return err_pg, false;
+        }
+        host = hostport[1..rb];
+        if rb + 1 < hostport.len {
+            if hostport[rb + 1] != ':' { pg_set_err(err_pg, "invalid port in postgres url"); return err_pg, false; }
+            let pv, pok = parse_int(hostport[rb + 2 ..]);
+            if !pok || pv < 1 || pv > 65535 { pg_set_err(err_pg, "invalid port in postgres url"); return err_pg, false; }
+            port = pv as! i32;
+        }
+    } else {
+        var col: i64 = -1;
+        for ch, idx in hostport {
+            if ch == ':' { col = idx; break; }
+        }
+        if col >= 0 {
+            host = hostport[..col];
+            if col + 1 < hostport.len {
+                let pv, pok = parse_int(hostport[col + 1 ..]);
+                if !pok || pv < 1 || pv > 65535 { pg_set_err(err_pg, "invalid port in postgres url"); return err_pg, false; }
+                port = pv as! i32;
+            }
+        } else {
+            host = hostport;
+        }
+    }
+    if host.len == 0 {
+        pg_set_err(err_pg, "empty host in postgres url");
+        return err_pg, false;
+    }
+
+    var dec: u8[>..] = [];
+    let u_off = dec.len;
+    let user_s = pg_pct_decode(raw_user, dec);
+    let u_len = user_s.len;
+    let p_off = dec.len;
+    let pw_s = pg_pct_decode(raw_pw, dec);
+    let p_len = pw_s.len;
+    let d_off = dec.len;
+    let db_s = pg_pct_decode(raw_db, dec);
+    let d_len = db_s.len;
+
+    // Parse query parameters (`sslmode`, `sslrootcert`).
+    var sslmode: const u8[:] = "disable";
+    var ca_off: i64 = 0;
+    var ca_len: i64 = 0;
+    if q_start >= 0 && q_start + 1 < end {
+        let qs = url[q_start + 1 .. end];
+        var qi: i64 = 0;
+        while qi < qs.len {
+            let ps = qi;
+            while qi < qs.len && qs[qi] != '&' { qi++; }
+            let pair = qs[ps..qi];
+            if qi < qs.len { qi++; }
+            var eq: i64 = -1;
+            for ch, idx in pair {
+                if ch == '=' { eq = idx; break; }
+            }
+            if eq > 0 {
+                let qk = pair[..eq];
+                let qv = pair[eq + 1 ..];
+                if qk == "sslmode" {
+                    if qv == "disable" { sslmode = "disable"; }
+                    else if qv == "require" || qv == "prefer" { sslmode = "require"; }
+                    else if qv == "verify-full" || qv == "verify-ca" { sslmode = "verify-full"; }
+                    else {
+                        pg_set_err(err_pg, "invalid sslmode in postgres url");
+                        return err_pg, false;
+                    }
+                } else if qk == "sslrootcert" && ca_file.len == 0 {
+                    ca_off = dec.len;
+                    let cs = pg_pct_decode(qv, dec);
+                    ca_len = cs.len;
+                }
+            }
+        }
+    }
+
+    let eff_ca = if ca_file.len > 0 { ca_file } else if ca_len > 0 { dec[ca_off .. ca_off + ca_len] } else { "" };
+    let eff_db = if d_len > 0 { dec[d_off .. d_off + d_len] } else { dec[u_off .. u_off + u_len] };
+    return pg_connect(host, port, dec[u_off .. u_off + u_len], dec[p_off .. p_off + p_len], eff_db, timeout_ms, sslmode, eff_ca);
+}
+
+// Transaction helpers: explicit begin/commit/rollback + scoped `pg_tx() { tx => ... }`.
+fn pg_begin(pg: Pg&) -> bool { return pg_exec(pg, "BEGIN"); }
+fn pg_commit(pg: Pg&) -> bool { return pg_exec(pg, "COMMIT"); }
+fn pg_rollback(pg: Pg&) -> bool { return pg_exec(pg, "ROLLBACK"); }
+
+struct PgTx {
+    ok: bool,
+}
+
+inline fn rollback(tx: PgTx&) {
+    tx.ok = false;
+}
+
+inline fn pg_tx_run<F>(tx: PgTx&) {
+    F(tx);
+}
+
+// Run block `F(tx)` inside `BEGIN` ... `COMMIT`. Calling `tx.rollback()` (or
+// setting `tx.ok = false`) automatically issues `ROLLBACK` and returns `false`.
+inline fn pg_tx<F>(pg: Pg&) -> bool {
+    if !pg_begin(pg) { return false; }
+    var tx = PgTx { ok: true };
+    pg_tx_run(tx) { t => F(t); };
+    if tx.ok {
+        return pg_commit(pg);
+    }
+    let _ = pg_rollback(pg);
+    return false;
+}
+
 // Force a clean reconnect using the stored connection parameters.
 fn pg_reconnect(pg: Pg&) -> bool {
     pg.err_len = 0;

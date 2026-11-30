@@ -543,18 +543,26 @@ import honk from "ZeDoExter/Honk@v1.1.0";
 import honk_redis from "../Honk/redis";
 import honk_pg from "../Honk/postgres";
 
-// Redis (TCP, TLS via "rediss://host", or "unix:/var/run/redis/redis.sock")
-var rd, rok = honk_redis::redis_connect("rediss://my-redis.upstash.io", 6379);
+// Load .env locally (real process env vars take precedence):
+let _ = honk::load_dotenv(".env.local");
+var env_buf: u8[>..] = [];
+
+// Redis (URI: redis:// or rediss://[user:pass@]host[:port][/db], or redis_connect)
+let rurl = honk::env_or("REDIS_URL", "redis://127.0.0.1:6379/0", env_buf);
+var rd, rok = honk_redis::redis_connect_url(rurl);
 rd.set("session:1", "ada", 3600);           // SET with EX 3600
 let val, hit = rd.get("session:1", app.tmp);
 rd.publish("room:lobby", "hello");
 
-// PostgreSQL (plain TCP/Unix, or cloud TLS via pg_connect_tls / sslmode="verify-full")
-var pg, pok = honk_pg::pg_connect_tls("db.neon.tech", 5432, "app", "secret", "appdb");
-var pb: u8[>..] = [];
-var p = honk_pg::pg_params(pb);
-p.add(42);
-app.pg_json_one(pg, "SELECT id, name, active FROM users WHERE id = $1", p);
+// PostgreSQL (1-line DATABASE_URL for Neon / Supabase / RDS + scoped pg_tx):
+let durl, has_db = honk::env("DATABASE_URL", env_buf);
+var pg, pok = honk_pg::pg_connect_url(durl);
+let ok_tx = pg.pg_tx() { tx =>
+    var pb: u8[>..] = [];
+    var p = honk_pg::pg_params(pb);
+    p.add(42);
+    if !pg.pg_exec_params("UPDATE users SET active = true WHERE id = $1", p) { tx.rollback(); }
+};
 ```
 
 ## Outbound HTTP/1.1 & HTTPS client (`http/`, zero compile-time `-dev` libs)

@@ -120,5 +120,31 @@ fn main() {
     assert(!bad_m_ok);
     bad_m.pg_close();
 
+    // 8. pg_connect_url() (percent-encoded pw + ?sslmode=verify-full + plain) & pg_tx() (COMMIT + ROLLBACK)
+    var url_tls: u8[>..] = [];
+    url_tls.append("postgresql://ada:s3cr3t-pg%21@127.0.0.1:");
+    url_tls.append(a[3]);
+    url_tls.append("/appdb?sslmode=verify-full&channel_binding=require");
+    var upg_tls, utls_ok = honk_pg::pg_connect_url(url_tls[..], 3000, ca_pem);
+    assert(utls_ok && upg_tls.pg_ping());
+
+    // Scoped pg_tx: commit path + rollback path
+    let tx_ok = upg_tls.pg_tx() { tx =>
+        if !upg_tls.pg_exec("SELECT 1") { tx.rollback(); }
+    };
+    assert(tx_ok);
+    let tx_rb = upg_tls.pg_tx() { tx =>
+        let _ = upg_tls.pg_exec("SELECT 1");
+        tx.rollback();
+    };
+    assert(!tx_rb);
+    let txlog, txl_ok = upg_tls.pg_query_json("SELECT '__txlog__'", out);
+    assert(txl_ok && txlog == "[{\"log\":\"BCBR\"}]");
+    upg_tls.pg_close();
+
+    var url_bad, ubad_ok = honk_pg::pg_connect_url("http://127.0.0.1:5432/appdb");
+    assert(!ubad_ok);
+    url_bad.pg_close();
+
     print("ALL POSTGRES WIRE V3 + SCRAM-SHA-256 + TLS TESTS PASSED");
 }

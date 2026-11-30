@@ -156,6 +156,7 @@ class MiniPostgres:
 
             cur_sql = ""
             cur_params = []
+            tx_log = []
             while not self.stop_flag:
                 hdr = recv_exact(conn, 5)
                 if not hdr:
@@ -189,7 +190,11 @@ class MiniPostgres:
                             pos += plen
                     send_msg(conn, b"2", b"")
                 elif tag == b"D":
-                    if "__fail__" not in cur_sql and cur_sql.startswith("SELECT * FROM items"):
+                    if cur_sql == "SELECT '__txlog__'":
+                        rd = bytearray(struct.pack("!H", 1))
+                        rd.extend(b"log\x00" + struct.pack("!IHihih", 0, 0, 25, -1, -1, 0))
+                        send_msg(conn, b"T", bytes(rd))
+                    elif "__fail__" not in cur_sql and cur_sql.startswith("SELECT * FROM items"):
                         cols = [
                             ("id", 23),
                             ("title", 25),
@@ -240,6 +245,22 @@ class MiniPostgres:
                             send_msg(conn, b"C", b"SELECT 1\x00")
                         else:
                             send_msg(conn, b"C", b"SELECT 0\x00")
+                    elif cur_sql == "BEGIN":
+                        tx_log.append("B")
+                        send_msg(conn, b"C", b"BEGIN\x00")
+                    elif cur_sql == "COMMIT":
+                        tx_log.append("C")
+                        send_msg(conn, b"C", b"COMMIT\x00")
+                    elif cur_sql == "ROLLBACK":
+                        tx_log.append("R")
+                        send_msg(conn, b"C", b"ROLLBACK\x00")
+                    elif cur_sql == "SELECT '__txlog__'":
+                        rd = bytearray(struct.pack("!H", 1))
+                        rd.extend(b"log\x00" + struct.pack("!IHihih", 0, 0, 25, -1, -1, 0))
+                        val = "".join(tx_log).encode()
+                        dr = struct.pack("!Hi", 1, len(val)) + val
+                        send_msg(conn, b"D", dr)
+                        send_msg(conn, b"C", b"SELECT 1\x00")
                     else:
                         send_msg(conn, b"C", b"OK\x00")
                 elif tag == b"S":

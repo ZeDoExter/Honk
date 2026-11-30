@@ -11,11 +11,12 @@ import honk.src.honk_pw.honk_pw;            // opt-in: Argon2id / scrypt / PBKDF
 import honk.src.honk_ws.honk_ws;            // opt-in: RFC 6455 WebSockets
 import honk.src.honk_openapi.honk_openapi;  // opt-in: OpenAPI 3.1.0 + Docs UI
 import honk.src.honk_html.honk_html;        // opt-in: XSS-safe streaming HTML builder
+import honk.src.honk_metrics.honk_metrics;  // opt-in: Prometheus /metrics + W3C traceparent
 import honk_sqlite from "../Honk/sqlite";   // opt-in: SQLite (-lsqlite3)
 import honk_gzip from "../Honk/gzip";       // opt-in: dynamic gzip (-lz)
-import honk_redis from "../Honk/redis";     // opt-in: Redis RESP2 (TCP/Unix, 0 ext libs)
-import honk_pg from "../Honk/postgres";     // opt-in: PostgreSQL Wire v3 + SCRAM-SHA-256 (0 ext libs)
-import honk_http from "../Honk/http";       // opt-in: outbound HTTP/1.1 client (TCP/Unix, 0 ext libs)
+import honk_redis from "../Honk/redis";     // opt-in: Redis RESP2 (TCP/TLS/Unix, 0 ext libs)
+import honk_pg from "../Honk/postgres";     // opt-in: PostgreSQL Wire v3 + SCRAM + TLS (0 ext libs)
+import honk_http from "../Honk/http";       // opt-in: outbound HTTP/1.1 + HTTPS (0 ext libs)
 import honk_tls from "../Honk/tls";         // opt-in: Native TLS 1.2/1.3 HTTPS & WSS (runtime libssl)
 import honk.src.honk_test.honk_test;        // opt-in: in-memory unit tester
 ```
@@ -33,6 +34,8 @@ helpers compile away completely so minimal binaries stay `~150 KiB`.
 | `honk::listen_workers(port: i32, n: i32) { app => … };` | Explicit multi-worker `listen` (`0` = `sched_getaffinity` CPU count, `1..64`) |
 | `honk::workers(n: i32) -> i32` / `honk::workers_env() -> i32` | Pre-`db_open()` worker fork (`0` = auto, `1..64`, or `$HONK_WORKERS`) |
 | `honk::arg_port(default_port: i32) -> i32` | Reads `argv[1]` when in `1..65535`, else `default_port` |
+| `honk::env(name, out) -> val, bool` / `env_or(name, def, out)` / `env_int_or(name, def)` / `env_set(name, val, overwrite = true)` | Read/write process environment variables (`getenv`/`setenv`) |
+| `honk::load_dotenv(path = ".env", overwrite = false) -> count, bool` | Parse `.env` (`#` comments, `export `, `'...'`/`"..."` quotes, `\n`/`\r`/`\t` escapes; existing process env vars take precedence by default) |
 | `app.group(prefix) { … };` | Nestable zero-alloc route prefix group (`"/api/v1"`); skips block in one branch when prefix misses |
 | `app.cors()` / `app.cors(origin)` | One-line CORS headers + automatic `204` `OPTIONS` preflight (`handled = true`) |
 | `app.cors_cfg(allow, methods?, headers?, max_age?, creds?)` | Origin allowlist (or `"*"`) with exact-match echo, always-on `Vary: Origin`, `credentials` refused with `"*"`, `Max-Age`, auto-`204` `OPTIONS` |
@@ -169,6 +172,7 @@ helpers compile away completely so minimal binaries stay `~150 KiB`.
 |---|---|
 | `honk_redis::redis_connect(host, port = 6379, timeout_ms = 3000, ca_file = "") -> Redis, bool` | TCP, TLS (`"rediss://host"` with strict CA + hostname/IP SAN verify), or `"unix:/path.sock"` (open 1 per worker after `honk::workers()`) |
 | `honk_redis::redis_connect_tls(host, port = 6379, ca_file = "", timeout_ms = 3000, verify = true) -> Redis, bool` | Explicit TLS 1.2/1.3 connect (accepts `"host"` or `"rediss://host"`, optional custom CA PEM) |
+| `honk_redis::redis_connect_url(url, timeout_ms = 3000, ca_file = "") -> Redis, bool` | URI connect (`redis://` or `rediss://[[user]:pass@]host[:port][/db]`), auto-`AUTH` + `SELECT` (replayed on reconnect) |
 | `r.ping()`, `r.auth(pw)`, `r.auth_user(u, pw)`, `r.select_db(db)`, `r.redis_close()` | Connection lifecycle + Redis 6+ ACL auth (remembered across reconnects) |
 | `r.redis_reconnect()`, `r.redis_ensure_connected()` | Clean reconnect replaying `AUTH` + `SELECT`; fast-path `poll(0)` liveness check (pre-send recovery, never silently retries mid-flight writes) |
 | `r.get(k, out)`, `r.set(k, v, ex_sec = 0)`, `r.set_nx(k, v, ex_sec = 0)`, `r.del(k)`, `r.exists(k)`, `r.expire(k, s)`, `r.ttl(k)` | Binary-safe KV, TTL, atomic `SET NX` locks |
@@ -182,6 +186,8 @@ helpers compile away completely so minimal binaries stay `~150 KiB`.
 |---|---|
 | `honk_pg::pg_connect(host, port, user, pw, db, timeout_ms = 5000, sslmode = "disable", ca_file = "") -> Pg, bool` | TCP or `"unix:/path.sock"`; `sslmode`: `"disable"` / `"require"` / `"verify-full"` (`SSLRequest` + TLS 1.2/1.3); Trust, Cleartext, RFC 7677 `SCRAM-SHA-256` |
 | `honk_pg::pg_connect_tls(host, port, user, pw, db, ca_file = "", timeout_ms = 5000) -> Pg, bool` | Cloud DB shorthand (`sslmode="verify-full"`, OS CA store or custom `ca_file`, strict hostname/IP SAN) |
+| `honk_pg::pg_connect_url(url, timeout_ms = 5000, ca_file = "") -> Pg, bool` | Standard `postgres://` / `postgresql://` URI parser (`%XX` decode, IPv6, `?sslmode=`, `?sslrootcert=`) |
+| `pg.pg_tx() { tx => ... } -> bool` / `pg.pg_begin()` / `pg.pg_commit()` / `pg.pg_rollback()` | Scoped SQL transaction (`BEGIN`..`COMMIT`, auto-`ROLLBACK` when `tx.rollback()` is called) |
 | `pg.pg_ping()`, `pg.pg_reconnect()`, `pg.pg_ensure_connected()` | Round-trip `Sync`->`ReadyForQuery` readiness probe + safe pre-send reconnect (never silently retries mid-flight writes) |
 | `pg.pg_close()` / `pg.pg_last_error()` | Sends clean `'X'` Terminate + closes fd / last backend error message |
 | `honk_pg::pg_params(buf)` + `p.add(str \| i64 \| bool)` / `p.add_null()` | Parameter collector (`$1..$32`, zero SQL injection) |

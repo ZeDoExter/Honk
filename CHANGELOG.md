@@ -1,5 +1,24 @@
 # Changelog
 
+## v1.2.2 — Env + Cloud DB DX (`honk::env`, `.env` loader, URI Connect, `pg_tx`)
+
+- **Environment & `.env` loader (`src/honk_app/honk_app.goose` + `src/shim/honk_shim.c`)**:
+  added `honk::env(name, out)`, `honk::env_or(name, default, out)`,
+  `honk::env_int_or(name, default)`, `honk::env_set(name, val, overwrite)`, and
+  `honk::load_dotenv(path = ".env", overwrite = false)` (supports `#` comments,
+  `export `, single/double quotes, `\n`/`\r`/`\t` escapes; existing process env
+  vars take precedence by default).
+- **PostgreSQL URI connect & transactions (`postgres/honk_pg.goose`)**:
+  added `honk_pg::pg_connect_url(url)` (`postgres://` / `postgresql://` with
+  `%XX` decoding, IPv6, `?sslmode=`, `?sslrootcert=`) plus `pg.pg_begin()`,
+  `pg.pg_commit()`, `pg.pg_rollback()`, and scoped `pg.pg_tx() { tx => ... }`
+  (auto-`ROLLBACK` on `tx.rollback()`). Verified end-to-end against live Neon
+  Cloud PostgreSQL (`DATABASE_URL` pooled + unpooled).
+- **Redis URI connect (`redis/honk_redis.goose`)**:
+  added `honk_redis::redis_connect_url(url)` (`redis://` / `rediss://` with
+  `%XX` credential decoding, automatic `AUTH` / ACL `AUTH user pass`, and
+  `/db` selection replayed across reconnects).
+
 ## v1.2.1 — Fullstack Production Starter (`examples/auth_ssr/`)
 
 - **Production SSR + Auth starter (`examples/auth_ssr/app.goose` + `Dockerfile`)**:
