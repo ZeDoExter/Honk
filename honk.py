@@ -5,12 +5,19 @@ Zero dependencies beyond Python 3. Run from anywhere; HONK_ROOT resolves to
 this file's directory (override with $HONK_ROOT).
 """
 
+import hashlib
+import hmac
 import os
+import platform
 import shutil
 import signal
 import subprocess
 import sys
+import tarfile
+import tempfile
 import time
+import urllib.error
+import urllib.request
 
 HONK_ROOT = os.path.abspath(os.environ.get(
     "HONK_ROOT", os.path.dirname(os.path.realpath(__file__))))
@@ -53,7 +60,7 @@ def toolchain_fingerprint():
     if gb:
         r = run([gb, "--version"], capture=True)
         goose_ver = r.stdout.strip() or r.stderr.strip()
-        goose_head = git_head(os.path.join(HONK_ROOT, "goose_repo"))
+        goose_head = goose_rev(os.path.join(HONK_ROOT, "goose_repo"), goose_ver)
     cc = shutil.which("gcc") or shutil.which("cc") or ""
     gcc_ver = ""
     if cc:
@@ -109,9 +116,13 @@ def cmd_doctor(_args):
         pinned = bool(fp["goose_head"]) and fp["goose_head"] == PINNED_GOOSE
         check(f"goose pinned ({PINNED_GOOSE[:9]})", pinned,
               f"got {(fp['goose_head'] or 'unknown')[:9]} — run ./honk setup")
-        gclean = git_clean(os.path.join(HONK_ROOT, "goose_repo"))
-        print(f"  [{'OK' if gclean else 'WARN'}] goose checkout clean"
-              + ("" if gclean else " — local mods make builds unreproducible"))
+        repo = os.path.join(HONK_ROOT, "goose_repo")
+        if os.path.isdir(os.path.join(repo, ".git")):
+            gclean = git_clean(repo)
+            print(f"  [{'OK' if gclean else 'WARN'}] goose checkout clean"
+                  + ("" if gclean else " — local mods make builds unreproducible"))
+        elif os.path.isfile(os.path.join(repo, ".honk-goose-rev")):
+            print("  [OK] goose prebuilt (verified)")
         print(f"        cc: {fp['cc'] or 'unknown'}")
         print(f"        honk: {(fp['honk_head'] or 'unknown')[:9]}")
     sys_sqlite = os.path.isfile("/usr/include/sqlite3.h")
@@ -124,6 +135,12 @@ def cmd_doctor(_args):
 
 PINNED_GOOSE = "2239b92eb2ae0e8f390f98640b09ff57a17698fc"
 GOOSE_UPSTREAM = "https://github.com/aardappel/goose.git"
+GOOSE_PREBUILT_URL = (
+    "https://github.com/ZeDoExter/Honk/releases/download/"
+    f"goose-{PINNED_GOOSE[:9]}/goose-linux-x86_64-{PINNED_GOOSE[:9]}.tar.gz"
+)
+GOOSE_PREBUILT_SHA256 = "53dd95d8f78c116692d44f7a8b72d9da3e828e5f9f3bd41ad121ae7c8542032d"
+GOOSE_MAX_TARBALL_BYTES = 32 * 1024 * 1024
 
 
 def git_head(repo):
@@ -133,6 +150,28 @@ def git_head(repo):
     except (OSError, subprocess.TimeoutExpired):
         return ""
     return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def goose_rev(repo, ver_out=None):
+    """Pinned revision for either a git checkout or a verified prebuilt bundle."""
+    if os.path.isdir(os.path.join(repo, ".git")):
+        return git_head(repo)
+    marker = os.path.join(repo, ".honk-goose-rev")
+    if not os.path.isfile(marker):
+        return ""
+    try:
+        with open(marker) as f:
+            rev = f.read().strip()
+    except OSError:
+        return ""
+    if ver_out is None:
+        gb = os.path.join(repo, "build-linux", "goose")
+        try:
+            r = subprocess.run([gb, "--version"], capture_output=True, text=True, timeout=5)
+            ver_out = (r.stdout + " " + r.stderr).strip() if r.returncode == 0 else ""
+        except (OSError, subprocess.TimeoutExpired):
+            ver_out = ""
+    return rev if rev and rev[:8] in ver_out else ""
 
 
 def git_clean(repo):
@@ -145,8 +184,93 @@ def git_clean(repo):
     return r.returncode == 0 and r.stdout.strip() == ""
 
 
-def cmd_setup(_args):
-    """Fresh-clone bootstrap: fetch + pin + build Goose, then verify."""
+def safe_extract_tar(tf, dest_dir):
+    """Extract tar members strictly inside dest_dir (reject traversal, absolutes, special files)."""
+    dest_real = os.path.realpath(dest_dir)
+    for m in tf.getmembers():
+        if m.name.startswith("/") or ".." in m.name.replace("\\", "/").split("/"):
+            raise ValueError(f"unsafe tar path: {m.name}")
+        if not (m.isfile() or m.isdir() or m.issym()):
+            raise ValueError(f"unsupported tar member type: {m.name}")
+        target = os.path.realpath(os.path.join(dest_real, m.name))
+        if target != dest_real and not target.startswith(dest_real + os.sep):
+            raise ValueError(f"tar member escapes dest: {m.name}")
+        if m.issym():
+            link_target = os.path.realpath(os.path.join(os.path.dirname(target), m.linkname))
+            if link_target != dest_real and not link_target.startswith(dest_real + os.sep):
+                raise ValueError(f"tar symlink escapes dest: {m.name} -> {m.linkname}")
+    tf.extractall(dest_dir)
+
+
+def install_prebuilt_goose(repo, url, want_sha256):
+    """Download + SHA-256 verify + smoke-check prebuilt Goose Linux x86_64 bundle.
+    Returns 'ok', 'fallback', or 'checksum_mismatch' (fail-closed)."""
+    if not want_sha256:
+        print("error: missing expected SHA-256 for prebuilt goose", file=sys.stderr)
+        return "checksum_mismatch"
+    print(f"downloading prebuilt goose ({PINNED_GOOSE[:9]}) ...")
+    tmp_dir = tempfile.mkdtemp(prefix=".honk-setup-", dir=HONK_ROOT)
+    tar_path = os.path.join(tmp_dir, "goose.tar.gz")
+    try:
+        h = hashlib.sha256()
+        total = 0
+        try:
+            with urllib.request.urlopen(url, timeout=30) as resp, open(tar_path, "wb") as out:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > GOOSE_MAX_TARBALL_BYTES:
+                        raise ValueError("tarball exceeds size limit")
+                    h.update(chunk)
+                    out.write(chunk)
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            print(f"prebuilt download unavailable ({e}) — falling back to source build")
+            return "fallback"
+
+        got_sha = h.hexdigest()
+        if not hmac.compare_digest(got_sha, want_sha256.lower()):
+            print(f"error: SHA-256 mismatch for prebuilt goose!\n"
+                  f"  expected: {want_sha256.lower()}\n"
+                  f"  got:      {got_sha}\n"
+                  f"refusing to install; run './honk setup --from-source' to build locally.",
+                  file=sys.stderr)
+            return "checksum_mismatch"
+
+        stage = os.path.join(tmp_dir, "stage")
+        os.makedirs(stage)
+        try:
+            with tarfile.open(tar_path, "r:gz") as tf:
+                safe_extract_tar(tf, stage)
+        except (tarfile.TarError, OSError, ValueError) as e:
+            print(f"prebuilt archive error ({e}) — falling back to source build")
+            return "fallback"
+
+        staged_repo = os.path.join(stage, "goose_repo")
+        cand = os.path.join(staged_repo, "build-linux", "goose")
+        if not is_goose_compiler(cand) or goose_rev(staged_repo) != PINNED_GOOSE:
+            print("prebuilt goose binary incompatible with this host — falling back to source build")
+            return "fallback"
+
+        if os.path.isdir(repo):
+            shutil.rmtree(repo)
+        os.replace(staged_repo, repo)
+        print(f"installed prebuilt goose {PINNED_GOOSE[:9]} ({total / 1048576:.1f} MiB, SHA-256 verified)")
+        return "ok"
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def cmd_setup(args):
+    """Fresh-clone bootstrap: fetch + verify prebuilt Goose (~3s) or build from source."""
+    from_source = False
+    for a in args:
+        if a == "--from-source":
+            from_source = True
+        else:
+            print(f"error: unknown flag {a} (supported: --from-source)", file=sys.stderr)
+            return 2
     if IS_WIN:
         print("Windows native setup is not automated: install MSVC + CMake,",
               "build goose_repo/ manually, or (recommended) use WSL2 and re-run",
@@ -154,9 +278,18 @@ def cmd_setup(_args):
         return 1
     repo = os.path.join(HONK_ROOT, "goose_repo")
     want_bin = os.path.join(repo, "build-linux", "goose")
-    if os.path.isfile(want_bin) and git_head(repo) == PINNED_GOOSE:
-        print("goose already built at pinned commit; verifying...")
+    if not from_source and os.path.isfile(want_bin) and goose_rev(repo) == PINNED_GOOSE:
+        print("goose already installed at pinned commit; verifying...")
         return cmd_doctor([])
+    is_linux_x64 = platform.system() == "Linux" and platform.machine() in ("x86_64", "amd64")
+    if not from_source and is_linux_x64 and not os.path.isdir(os.path.join(repo, ".git")):
+        url = os.environ.get("HONK_GOOSE_URL", GOOSE_PREBUILT_URL)
+        sha = os.environ.get("HONK_GOOSE_SHA256", GOOSE_PREBUILT_SHA256)
+        res = install_prebuilt_goose(repo, url, sha)
+        if res == "ok":
+            return cmd_doctor([])
+        if res == "checksum_mismatch":
+            return 1
     for tool, pkg in (("git", "git"), ("cmake", "cmake"),
                       ("g++", "g++"), ("python3", "python3")):
         if not shutil.which(tool):
@@ -164,6 +297,8 @@ def cmd_setup(_args):
                   "'sudo apt-get install -y git cmake g++ python3 make' first",
                   file=sys.stderr)
             return 1
+    if os.path.isdir(repo) and not os.path.isdir(os.path.join(repo, ".git")):
+        shutil.rmtree(repo)
     if not os.path.isdir(os.path.join(repo, ".git")):
         print(f"cloning {GOOSE_UPSTREAM} ...")
         r = run(["git", "clone", GOOSE_UPSTREAM, repo])

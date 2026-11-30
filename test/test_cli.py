@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Regression suite for ./honk CLI: goose_bin validation, new, build, and fast dev Ctrl-C."""
 
+import hashlib
+import http.server
 import os
 import shutil
 import signal
@@ -8,7 +10,9 @@ import socket
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
+import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -135,10 +139,88 @@ def test_new_build_and_dev_ctrl_c():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_setup_prebuilt_and_sha256_check():
+    """./honk setup downloads + verifies SHA-256 prebuilt bundle fast, and fails
+    closed on checksum mismatch without extracting."""
+    tmp = tempfile.mkdtemp(prefix="honk_setup_test_")
+    try:
+        # Build a tiny valid prebuilt goose tarball locally
+        stage = os.path.join(tmp, "stage")
+        gbin = os.path.join(stage, "goose_repo", "build-linux", "goose")
+        os.makedirs(os.path.dirname(gbin))
+        with open(gbin, "w") as f:
+            f.write("#!/bin/sh\necho 'goose v2026.4-78-g2239b92e (runtime 68cc5acec0ef)'\n")
+        os.chmod(gbin, 0o755)
+        with open(os.path.join(stage, "goose_repo", ".honk-goose-rev"), "w") as f:
+            f.write("2239b92eb2ae0e8f390f98640b09ff57a17698fc\n")
+
+        serve_dir = os.path.join(tmp, "www")
+        os.makedirs(serve_dir)
+        tar_path = os.path.join(serve_dir, "goose.tar.gz")
+        with tarfile.open(tar_path, "w:gz") as tf:
+            tf.add(os.path.join(stage, "goose_repo"), arcname="goose_repo")
+        with open(tar_path, "rb") as f:
+            good_sha = hashlib.sha256(f.read()).hexdigest()
+
+        class QuietHandler(http.server.SimpleHTTPRequestHandler):
+            def __init__(self, *a, **kw):
+                super().__init__(*a, directory=serve_dir, **kw)
+            def log_message(self, *_):
+                pass
+
+        httpd = http.server.HTTPServer(("127.0.0.1", 0), QuietHandler)
+        port = httpd.server_address[1]
+        th = threading.Thread(target=httpd.serve_forever, daemon=True)
+        th.start()
+        try:
+            url = f"http://127.0.0.1:{port}/goose.tar.gz"
+
+            # 1. Tampered SHA-256 MUST fail closed and not create goose_repo/
+            bad_root = os.path.join(tmp, "root_bad")
+            os.makedirs(bad_root)
+            env_bad = dict(os.environ)
+            env_bad["HONK_ROOT"] = bad_root
+            env_bad["HONK_GOOSE_URL"] = url
+            env_bad["HONK_GOOSE_SHA256"] = "0" * 64
+            rb = subprocess.run([sys.executable, HONK_PY, "setup"],
+                                capture_output=True, text=True, env=env_bad, timeout=10)
+            assert rb.returncode != 0, f"expected sha mismatch failure: {rb.stdout} {rb.stderr}"
+            assert "sha-256 mismatch" in rb.stderr.lower(), rb.stderr
+            assert not os.path.exists(os.path.join(bad_root, "goose_repo")), "should not extract on bad sha"
+
+            # 2. Valid SHA-256 installs in <2s and passes doctor
+            ok_root = os.path.join(tmp, "root_ok")
+            os.makedirs(ok_root)
+            env_ok = dict(os.environ)
+            env_ok["HONK_ROOT"] = ok_root
+            env_ok["HONK_GOOSE_URL"] = url
+            env_ok["HONK_GOOSE_SHA256"] = good_sha
+            t0 = time.monotonic()
+            ro = subprocess.run([sys.executable, HONK_PY, "setup"],
+                                capture_output=True, text=True, env=env_ok, timeout=10)
+            dt = time.monotonic() - t0
+            assert ro.returncode == 0, f"setup failed: {ro.stdout}\n{ro.stderr}"
+            assert "SHA-256 verified" in ro.stdout, ro.stdout
+            assert "[OK] goose pinned (2239b92eb)" in ro.stdout, ro.stdout
+            assert "[OK] goose prebuilt (verified)" in ro.stdout, ro.stdout
+
+            # 3. Unknown flag returns 2
+            rf = subprocess.run([sys.executable, HONK_PY, "setup", "--bogus"],
+                                capture_output=True, text=True, env=env_ok, timeout=5)
+            assert rf.returncode == 2, rf.returncode
+            print(f"  [PASS] test_setup_prebuilt_and_sha256_check ({dt * 1000:.0f} ms)")
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     print("=== Running ./honk CLI Regression Suite ===")
     test_rejects_non_compiler_goose_on_path()
     test_watch_mtimes_prunes_ignored_dirs()
+    test_setup_prebuilt_and_sha256_check()
     test_new_build_and_dev_ctrl_c()
     print("=== ALL CLI REGRESSION TESTS PASSED ===\n")
 

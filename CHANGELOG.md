@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.1.3 — Fast `./honk setup` (~2s Prebuilt Goose + SHA-256 Verification)
+
+- **Fast onboarding (`honk.py`)**: `./honk setup` on Linux `x86_64` now
+  downloads the pinned `goose-linux-x86_64-2239b92eb.tar.gz` bundle (`2.7 MiB`)
+  from GitHub Releases, verifies its SHA-256 checksum (fail-closed on mismatch),
+  safely extracts it, and smoke-tests `goose --version` — cutting fresh-clone
+  setup from 3–5 minutes down to **~2 seconds**.
+- **Automatic fallback & source flag**: automatically falls back to `git clone`
+  + `cmake` on non-`x86_64` hosts, offline networks, or incompatible glibc, or
+  explicitly via `./honk setup --from-source`.
+- **CLI regression tests (`test/test_cli.py`)**: added localhost HTTP tests for
+  valid prebuilt install + `doctor` verification and fail-closed SHA-256
+  mismatch rejection.
+- **CI (`.github/workflows/ci.yml`)**: ignores `goose-*` toolchain asset tags.
+
 ## v1.1.2 — Cloud DB TLS (`postgres/` `SSLRequest` + `redis/` TLS)
 
 - **PostgreSQL TLS (`postgres/honk_pg.goose`)**: sends standard `SSLRequest`

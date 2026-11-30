@@ -7,7 +7,7 @@ heap allocations — at `95%` of hand-written C speed.
 
 ```sh
 git clone https://github.com/ZeDoExter/Honk.git && cd Honk
-./honk setup                               # clones + builds pinned Goose compiler
+./honk setup                               # ~2s prebuilt Goose (SHA-256 verified, or --from-source)
 ./honk new my-api && ./honk dev my-api     # scaffold single main.goose + auto-reload
 curl http://127.0.0.1:18080/               # Hello from my-api!
 ```
