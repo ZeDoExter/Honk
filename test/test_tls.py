@@ -77,6 +77,136 @@ def read_ws_frame(sock):
     return op, rx(plen)
 
 
+def h2_frame(ftype, flags, sid, payload=b""):
+    n = len(payload)
+    return bytes([
+        (n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff,
+        ftype, flags,
+        (sid >> 24) & 0x7f, (sid >> 16) & 0xff, (sid >> 8) & 0xff, sid & 0xff,
+    ]) + payload
+
+
+def h2_read_frame(sock):
+    def rx(n):
+        buf = bytearray()
+        while len(buf) < n:
+            c = sock.recv(n - len(buf))
+            assert c, "h2 EOF"
+            buf.extend(c)
+        return bytes(buf)
+    h = rx(9)
+    n = (h[0] << 16) | (h[1] << 8) | h[2]
+    ftype, flags = h[3], h[4]
+    sid = struct.unpack("!I", h[5:9])[0] & 0x7fffffff
+    return ftype, flags, sid, rx(n) if n > 0 else b""
+
+
+def run_h2_tests(port, cert):
+    # A. Real `curl --http2` (nghttp2): GET /, GET /json, 80 KiB POST /echo, static_dir, multi-URL single conn
+    if shutil.which("curl"):
+        r = subprocess.run([
+            "curl", "-sS", "--http2", "--cacert", cert, "-D", "-",
+            f"https://localhost:{port}/",
+        ], capture_output=True, text=True, timeout=15)
+        assert r.returncode == 0, f"curl h2 GET / failed: {r.stderr}"
+        assert r.stdout.startswith("HTTP/2 200") and r.stdout.endswith("hello-tls"), r.stdout[:120]
+
+        # 80 KiB POST exceeds default 65535 flow-control window in BOTH directions!
+        big = ("0123456789ABCDEF" * 5120).encode()  # 80 KiB
+        r2 = subprocess.run([
+            "curl", "-sS", "--http2", "--cacert", cert, "-X", "POST",
+            "--data-binary", "@-", f"https://localhost:{port}/echo",
+        ], input=big, capture_output=True, timeout=15)
+        assert r2.returncode == 0 and r2.stdout == big, f"curl h2 80KiB POST failed: rc={r2.returncode} len={len(r2.stdout)} err={r2.stderr}"
+
+        # Static file + multiplexed parallel requests (-Z) on HTTP/2
+        r3 = subprocess.run([
+            "curl", "-sS", "--http2", "-Z", "--cacert", cert,
+            "-w", "\n%{http_version}:%{http_code}\n",
+            f"https://localhost:{port}/",
+            f"https://localhost:{port}/json",
+            f"https://localhost:{port}/static/index.html",
+        ], capture_output=True, text=True, timeout=15)
+        assert r3.returncode == 0, f"curl h2 -Z failed: {r3.stderr}"
+        assert r3.stdout.count("2:200") == 3, r3.stdout
+        assert "hello-tls" in r3.stdout and '"tls":true' in r3.stdout and "<html" in r3.stdout.lower(), r3.stdout
+
+    # B. Raw RFC 9113 multiplexed burst + PING ACK + HPACK Huffman + dynamic indexing
+    h2ctx = ssl.create_default_context(cafile=cert)
+    h2ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    h2ctx.set_alpn_protocols(["h2", "http/1.1"])
+    raw = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+    with h2ctx.wrap_socket(raw, server_hostname="localhost") as s:
+        assert s.selected_alpn_protocol() == "h2", f"expected ALPN h2, got {s.selected_alpn_protocol()}"
+        # Stream 1: GET / (indexed :method=GET 0x82, :path=/ 0x84, :scheme=https 0x87, :authority=localhost)
+        h1 = bytes([0x82, 0x84, 0x87, 0x41, 9]) + b"localhost"
+        # Stream 3: GET /json (reuses dynamic index 62 for :authority=localhost! + literal :path=/json)
+        h3 = bytes([0x82, 0x87, 0xbe, 0x04, 5]) + b"/json"
+        # Stream 5: POST /echo (0x83 :method=POST, :scheme=https 0x87, dyn 62 :authority, :path=/echo)
+        h5 = bytes([0x83, 0x87, 0xbe, 0x04, 5]) + b"/echo"
+
+        burst = (
+            b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+            + h2_frame(0x04, 0x00, 0, b"")              # client SETTINGS
+            + h2_frame(0x06, 0x00, 0, b"honkping")      # PING
+            + h2_frame(0x01, 0x05, 1, h1)               # Stream 1 HEADERS (END_STREAM|END_HEADERS)
+            + h2_frame(0x01, 0x05, 3, h3)               # Stream 3 HEADERS (END_STREAM|END_HEADERS)
+            + h2_frame(0x01, 0x04, 5, h5)               # Stream 5 HEADERS (END_HEADERS)
+            + h2_frame(0x00, 0x01, 5, b"h2-mux-body")   # Stream 5 DATA (END_STREAM)
+        )
+        s.sendall(burst)
+
+        got_settings = False
+        got_settings_ack = False
+        got_ping_ack = False
+        bodies = {1: bytearray(), 3: bytearray(), 5: bytearray()}
+        done = set()
+        deadline = time.monotonic() + 5.0
+        while len(done) < 3 or not (got_settings and got_settings_ack and got_ping_ack):
+            assert time.monotonic() < deadline, f"h2 timeout: done={done} s={got_settings} sa={got_settings_ack} p={got_ping_ack}"
+            ft, fl, sid, pay = h2_read_frame(s)
+            if ft == 0x04:
+                if fl & 0x01:
+                    got_settings_ack = True
+                else:
+                    got_settings = True
+                    s.sendall(h2_frame(0x04, 0x01, 0, b""))  # ACK server SETTINGS
+            elif ft == 0x06 and (fl & 0x01):
+                assert pay == b"honkping", pay
+                got_ping_ack = True
+            elif ft == 0x01 and sid in bodies:
+                assert pay and pay[0] == 0x88, f"expected :status 200 (0x88) on stream {sid}, got {pay[:4]!r}"
+                if fl & 0x01:
+                    done.add(sid)
+            elif ft == 0x00 and sid in bodies:
+                bodies[sid].extend(pay)
+                if fl & 0x01:
+                    done.add(sid)
+
+        assert bytes(bodies[1]) == b"hello-tls", bodies[1]
+        assert pyjson.loads(bytes(bodies[3]))["tls"] is True, bodies[3]
+        assert bytes(bodies[5]) == b"h2-mux-body", bodies[5]
+        s.sendall(h2_frame(0x07, 0x00, 0, struct.pack("!II", 0, 0)))  # clean GOAWAY
+
+    # C. Malformed HTTP/2 preface fails closed with GOAWAY(PROTOCOL_ERROR)
+    raw_bad = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+    with h2ctx.wrap_socket(raw_bad, server_hostname="localhost") as sb:
+        assert sb.selected_alpn_protocol() == "h2"
+        sb.sendall(b"NOT_A_VALID_HTTP2_PREFACE_12345")
+        got_goaway = False
+        for _ in range(4):
+            try:
+                ft, _, _, pay = h2_read_frame(sb)
+            except (AssertionError, OSError, ssl.SSLError):
+                break
+            if ft == 0x07:
+                err_code = struct.unpack("!I", pay[4:8])[0]
+                assert err_code == 1, f"expected PROTOCOL_ERROR(1), got {err_code}"
+                got_goaway = True
+                break
+        assert got_goaway, "expected GOAWAY on invalid h2 preface"
+
+
 def main():
     binary = sys.argv[1] if len(sys.argv) > 1 else "./test/app_tls"
     port = int(sys.argv[2]) if len(sys.argv) > 2 else 18495
@@ -151,7 +281,10 @@ def main():
                     except OSError:
                         pass
 
-                # 5. Server still healthy after plaintext probe -> clean SIGTERM
+                # 5. Native HTTP/2 (ALPN h2: curl/nghttp2 80 KiB + multiplexed burst + PING + GOAWAY)
+                run_h2_tests(port, cert)
+
+                # 6. Server still healthy after H2 & plaintext probe -> clean SIGTERM
                 raw2 = socket.create_connection(("127.0.0.1", port), timeout=5.0)
                 with ctx.wrap_socket(raw2, server_hostname="localhost") as tls2:
                     rf2 = tls2.makefile("rb")
@@ -171,8 +304,8 @@ def main():
         stderr = open(err_path, "rb").read().decode("utf-8", errors="replace")
         for tok in ("AddressSanitizer", "UndefinedBehaviorSanitizer", "LeakSanitizer"):
             assert tok not in stderr, f"sanitizer token in stderr:\n{stderr}"
-        print(f"  [PASS] Native TLS ({ver}, keep-alive, 64 KiB POST, static_dir, WSS, plaintext-reject, SIGTERM exit 0)")
-        print(f"=== NATIVE TLS SUITE PASSED [{label}] ===\n")
+        print(f"  [PASS] Native TLS + HTTP/2 ({ver}, ALPN h2 + http/1.1, curl/nghttp2 80 KiB + mux, static_dir, WSS, GOAWAY, SIGTERM exit 0)")
+        print(f"=== NATIVE TLS + HTTP/2 SUITE PASSED [{label}] ===\n")
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 

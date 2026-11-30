@@ -205,14 +205,14 @@ helpers compile away completely so minimal binaries stay `~150 KiB`.
 | `http_unix(sock_path, method, target, body, ctype, out, extra_hdrs?, timeout_ms?)` | HTTP/1.1 over Unix domain socket (Docker daemon / local sidecar proxies) |
 | `resp.status`, `resp.body(out)`, `resp.header(out, name) -> val, bool`, `resp.error()` | Inspect status, body slice, case-insensitive headers, and error message |
 
-## Native TLS (`tls/honk_tls`, HTTPS/1.1 & WSS via runtime `libssl.so.3`)
+## Native TLS & HTTP/2 (`tls/honk_tls`, ALPN `h2` + HTTPS/1.1 + WSS via runtime `libssl.so.3`)
 
 | Signature | Notes |
 |---|---|
-| `honk_tls::listen_tls(port, cert_pem, key_pem) { app => … };` | HTTPS/1.1 + WSS server (TLS 1.2/1.3 min; 1 worker or `$HONK_WORKERS`; forks before OpenSSL init) |
-| `honk_tls::listen_tls_workers(port, n, cert_pem, key_pem) { app => … };` | Explicit multi-worker HTTPS/1.1 + WSS (`0` = auto CPUs, `1..64`) |
-| `honk_tls::listen_tls_at(bind_spec, port, cert_pem, key_pem) { app => … };` | Explicit bind (`"127.0.0.1"`, `"::"`, `"v6only:::"`) + HTTPS/1.1 |
-| `honk_tls::tls_init(cert_pem, key_pem) -> bool` | Low-level per-worker TLS hook attach (call after `fork()` / `workers()`, before `serve()`) |
+| `honk_tls::listen_tls(port, cert_pem, key_pem) { app => … };` | Native TLS 1.2/1.3 server with ALPN `h2` (RFC 9113 HTTP/2 + HPACK multiplexing) and `http/1.1` + WSS fallback; 1 worker or `$HONK_WORKERS`; forks before OpenSSL init |
+| `honk_tls::listen_tls_workers(port, n, cert_pem, key_pem) { app => … };` | Explicit multi-worker HTTP/2 + HTTPS/1.1 + WSS (`0` = auto CPUs, `1..64`) |
+| `honk_tls::listen_tls_at(bind_spec, port, cert_pem, key_pem) { app => … };` | Explicit bind (`"127.0.0.1"`, `"::"`, `"v6only:::"`) + HTTP/2 / HTTPS/1.1 |
+| `honk_tls::tls_init(cert_pem, key_pem) -> bool` | Low-level per-worker TLS + ALPN `h2` hook attach (call after `fork()` / `workers()`, before `serve()`) |
 
 ## Observability — Prometheus `/metrics` & W3C `traceparent` (`import honk.src.honk_metrics.honk_metrics;`)
 

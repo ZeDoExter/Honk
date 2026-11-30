@@ -1,5 +1,25 @@
 # Changelog
 
+## v1.3.0 — Opt-in Native HTTP/2 (`h2` ALPN over `tls/`)
+
+- **Native HTTP/2 server (`src/shim/honk_h2.{h,c}` + `src/shim/honk_tls_shim.c`)**:
+  strictly opt-in behind `tls/` (`0` bytes in plain-HTTP binaries —
+  `examples/quickstart/app` unchanged at `184.1 KiB`; zero `libnghttp2-dev` or
+  `libssl-dev` install required).
+  - Negotiates ALPN `h2` with seamless `http/1.1` fallback (keeping HTTP/1.1
+    keep-alive and `wss://` WebSockets zero-overhead).
+  - Full RFC 9113 binary framing (`SETTINGS`, `PING`, `WINDOW_UPDATE`,
+    `HEADERS`, `CONTINUATION`, `DATA`, `PRIORITY`, `RST_STREAM`, `GOAWAY`,
+    `PADDED`) and RFC 7541 HPACK (all 61 static entries, dynamic table FIFO
+    eviction + size updates, canonical Appendix B Huffman decoder).
+  - Works transparently with all existing Honk routes (`app.get/post/json/html`,
+    `static_dir`, auth, gzip, metrics) with bidirectional flow control across
+    128 concurrent streams per connection.
+  - Verified against real `curl --http2` (`nghttp2`) — 80 KiB POST across
+    multiple flow-control windows, `-Z` multiplexed streams, `static_dir`, plus
+    raw RFC 9113 multiplexed burst, `PING ACK`, and `GOAWAY(PROTOCOL_ERROR)` in
+    both Release and ASan+UBSan+LSan (`0` findings).
+
 ## v1.2.2 — Env + Cloud DB DX (`honk::env`, `.env` loader, URI Connect, `pg_tx`)
 
 - **Environment & `.env` loader (`src/honk_app/honk_app.goose` + `src/shim/honk_shim.c`)**:

@@ -1,14 +1,15 @@
-// honk_tls.goose -- opt-in Native TLS (HTTPS/1.1 & WSS) via runtime libssl.so.3.
+// honk_tls.goose -- opt-in Native TLS (HTTPS/2 + HTTPS/1.1 & WSS) via runtime libssl.so.3.
 //
 // Declared beside honk_tls.build so apps need no .build file of their own:
 //   import honk from "../..";
 //   import honk_tls from "../../tls";
 //
-// Zero compile-time libssl-dev dependency (loads libssl.so.3 at runtime via
-// dlopen) and 0 bytes compiled into binaries that do not import honk_tls.
-// Forks workers BEFORE initializing OpenSSL so every worker owns an isolated
-// SSL_CTX and DRBG state. Supports HTTPS/1.1, keep-alive, static_dir, SSE,
-// and WSS WebSockets (+ cross-worker WS pub/sub).
+// Zero compile-time libssl-dev / libnghttp2-dev dependency (loads libssl.so.3 at
+// runtime via dlopen) and 0 bytes compiled into binaries that do not import
+// honk_tls. Forks workers BEFORE initializing OpenSSL so every worker owns an
+// isolated SSL_CTX and DRBG state. Negotiates ALPN `h2` (RFC 9113 + HPACK
+// multiplexed HTTP/2) with automatic `http/1.1` fallback (keep-alive, static_dir,
+// SSE, and WSS WebSockets + cross-worker WS pub/sub).
 
 namespace honk_tls;
 

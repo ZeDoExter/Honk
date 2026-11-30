@@ -65,7 +65,7 @@ How it gets there:
 | [`examples/fullstack_todo/`](examples/fullstack_todo/) | ~45-line single-file Todo app (`sendfile` UI + SQLite API) |
 | [`examples/auth_ssr/`](examples/auth_ssr/) | Production SSR + Auth starter (`honk_html` + Argon2id + signed cookies + CSRF + SQLite + `/metrics` + `Dockerfile`) |
 | [`examples/chat/`](examples/chat/) | Multi-room WebSocket chat dogfood app (rooms + JWT + SQLite + rate limits) |
-| [`docs/DECISIONS.md`](docs/DECISIONS.md) | Architecture decision record (D-001–D-028) |
+| [`docs/DECISIONS.md`](docs/DECISIONS.md) | Architecture decision record (D-001–D-029) |
 
 ## Build, test, deploy
 

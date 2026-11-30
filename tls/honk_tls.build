@@ -1,2 +1,2 @@
-c_sources = ["../src/shim/honk_tls_shim.c"];
+c_sources = ["../src/shim/honk_tls_shim.c", "../src/shim/honk_h2.c"];
 c_include = ["../src/shim"];

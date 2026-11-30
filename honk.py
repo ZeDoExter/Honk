@@ -507,6 +507,7 @@ def build_app(goose_file, out_bin, asan=False):
         srcs.append(f"{shim}/honk_sock_shim.c")
     if uses_tls(goose_file):
         srcs.append(f"{shim}/honk_tls_shim.c")
+        srcs.append(f"{shim}/honk_h2.c")
     # One TU per cc call: ccache cannot cache multi-file compiles, and the
     # shim objects are identical across every ASan target (cache hits).
     objdir = stem + ".asan.d"

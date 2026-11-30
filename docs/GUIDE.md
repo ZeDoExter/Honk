@@ -589,10 +589,11 @@ verification (fail-closed on untrusted or mismatched certs). Plain `http://`
 never touches `libssl`. Cross-origin redirects (host, port, or scheme change)
 automatically strip `Authorization` and `Cookie` headers.
 
-## Native TLS — HTTPS/1.1 & WSS (`tls/`, zero compile-time `-lssl`)
+## Native TLS & HTTP/2 — ALPN `h2`, HTTPS/1.1 & WSS (`tls/`, zero compile-time `-dev` libs)
 
-Terminate TLS directly in Honk (TLS 1.2+ / TLS 1.3 via runtime `dlopen` of
-`libssl.so.3` — no `libssl-dev` install needed, 0 bytes in plain-HTTP binaries):
+Terminate TLS 1.2/1.3 and **native HTTP/2 (`h2` ALPN)** directly in Honk via
+runtime `dlopen("libssl.so.3")` (no `libssl-dev` or `libnghttp2-dev` needed,
+`0` bytes in plain-HTTP binaries):
 
 ```goose
 import honk from "ZeDoExter/Honk@v1.1.0";
@@ -600,16 +601,19 @@ import honk_tls from "../Honk/tls";
 
 fn main() {
     honk_tls::listen_tls(8443, "/etc/certs/fullchain.pem", "/etc/certs/privkey.pem") { app =>
-        app.get("/", "Hello over TLS 1.3!");
+        app.get("/", "Hello over HTTP/2 & TLS 1.3!");
         app.static_dir("/static", "public");
     };
 }
 ```
 
-Use `listen_tls_workers(8443, 0, cert, key)` or `$HONK_WORKERS=auto` for
-multi-core HTTPS (workers fork *before* OpenSSL init so each process has an
-isolated `SSL_CTX` and DRBG). For ACME auto-certs and HTTP/2/3, placing Caddy
-or nginx in front of plain HTTP Honk remains supported and recommended.
+Clients offering ALPN `h2` (browsers, `curl --http2`, Go, `httpx`) get full
+RFC 9113 multiplexed HTTP/2 + HPACK automatically with zero route changes;
+HTTP/1.1 and `wss://` WebSocket clients seamlessly negotiate `http/1.1`. Use
+`listen_tls_workers(8443, 0, cert, key)` or `$HONK_WORKERS=auto` for multi-core
+HTTPS/2 (workers fork *before* OpenSSL init so each process owns an isolated
+`SSL_CTX` and DRBG). For ACME auto-certs and HTTP/3, placing Caddy or nginx in
+front of plain HTTP Honk remains supported.
 
 ## Observability — Prometheus `/metrics` & W3C `traceparent` (`honk_metrics`)
 
