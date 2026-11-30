@@ -19,6 +19,12 @@
   `%XX` credential decoding, automatic `AUTH` / ACL `AUTH user pass`, and
   `/db` selection replayed across reconnects).
 
+- **Docker (`Dockerfile`, `examples/auth_ssr/Dockerfile`)**: switched runtime
+  stage from `debian:13-slim` (~30 MB) to static musl C builds on `FROM scratch`
+  (zero OS/shell/deps): `honk:quickstart` dropped from **`30 MB` -> `167 KB`**
+  (180× smaller) and `honk:auth-ssr` (with statically-linked SQLite3 + Argon2id)
+  dropped from **`30.1 MB` -> `1.82 MB`** (16.5× smaller).
+
 ## v1.2.1 — Fullstack Production Starter (`examples/auth_ssr/`)
 
 - **Production SSR + Auth starter (`examples/auth_ssr/app.goose` + `Dockerfile`)**:
