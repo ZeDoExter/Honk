@@ -2,12 +2,11 @@ name: ci
 
 on:
   push:
-    tags-ignore:
-      - 'goose-*'
   pull_request:
 
 jobs:
   build-test:
+    if: ${{ !startsWith(github.ref, 'refs/tags/goose-') }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
