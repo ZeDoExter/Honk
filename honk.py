@@ -765,6 +765,7 @@ def cmd_test(_args):
         build("test/app_fullstack.goose", "test/app_fullstack"),
         build("examples/quickstart/app.goose", "examples/quickstart/app"),
         build("examples/fullstack_todo/app.goose", "examples/fullstack_todo/app"),
+        build("examples/auth_ssr/app.goose", "examples/auth_ssr/app"),
     ])
     gate("cli regression suite (goose_bin, new, build, dev Ctrl-C)",
          lambda: suite(["python3", "test/test_cli.py"]))
@@ -835,6 +836,8 @@ def cmd_test(_args):
          lambda: suite(["python3", "test/test_fullstack.py", "./test/app_fullstack", "18440", "Release"]))
     gate("fullstack suite (ASan+UBSan+LSan)",
          lambda: suite(["python3", "test/test_fullstack.py", "./test/app_fullstack_asan", "18450", "ASan"]))
+    gate("auth+ssr starter suite (Release)",
+         lambda: suite(["python3", "test/test_auth_ssr.py", "./examples/auth_ssr/app", "18498", "Release"]))
 
     print(f"\n{'ALL GREEN' if not fails else 'FAILURES: ' + ', '.join(fails)}")
     return 0 if not fails else 1

@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.2.1 — Fullstack Production Starter (`examples/auth_ssr/`)
+
+- **Production SSR + Auth starter (`examples/auth_ssr/app.goose` + `Dockerfile`)**:
+  single-file `222 KiB` Release binary combining `honk_html` (XSS-safe SSR),
+  `honk_pw` (Argon2id v1.3), `honk_auth` (HMAC-SHA256 signed `HttpOnly;
+  SameSite=Lax` cookies), Origin/CSRF guard on `POST`, `honk_sqlite` (WAL +
+  prepared statements), and `honk_metrics` (Prometheus `/metrics` + W3C
+  `traceparent`), with a slim multi-stage `Dockerfile` using `./honk setup`.
+- **CI gate (`test/test_auth_ssr.py` + `honk.py`)**: end-to-end smoke test
+  covering registration, XSS escaping, Argon2id login, signed-cookie tamper
+  rejection, cross-origin CSRF `403`, logout, `/metrics`, `traceparent`, and
+  clean `SIGTERM` drain (verified in Release + ASan+UBSan+LSan).
+
 ## v1.2.0 — Microservice Observability (Prometheus `/metrics` & W3C `traceparent`)
 
 - **Opt-in pure-Goose `src/honk_metrics/honk_metrics.goose`**: `0` C deps, `0`

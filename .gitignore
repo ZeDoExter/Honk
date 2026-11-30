@@ -45,3 +45,6 @@ todos.db*
 .honk-dev-*
 examples/quickstart/app
 examples/quickstart/app_asan
+examples/auth_ssr/app
+examples/auth_ssr/app_asan
+auth.db*
