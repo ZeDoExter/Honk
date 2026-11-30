@@ -30,6 +30,112 @@ fn arg_port(default_port: i32) -> i32 {
     return default_port;
 }
 
+// Read process environment variable `name` into `out`. Returns `(val, found)`.
+inline fn env(name: const u8[:], out: u8[>..]&) -> const u8[:], bool {
+    let s = out.len;
+    let n = honk_env_get(name, out);
+    if n < 0 { return "", false; }
+    return out[s .. s + n], true;
+}
+
+// Read process environment variable `name`, or return `default_val` when unset/empty.
+inline fn env_or(name: const u8[:], default_val: const u8[:], out: u8[>..]&) -> const u8[:] {
+    let v, ok = env(name, out);
+    if ok && v.len > 0 { return v; }
+    return default_val;
+}
+
+// Read integer environment variable `name`, or `default_val` when unset/invalid.
+inline fn env_int_or(name: const u8[:], default_val: i64) -> i64 {
+    var tmp: u8[>..] = [];
+    let v, ok = env(name, tmp);
+    if !ok || v.len == 0 { return default_val; }
+    let n, nok = parse_int(v);
+    return if nok { n } else { default_val };
+}
+
+// Set process environment variable `name` = `val` (POSIX setenv).
+inline fn env_set(name: const u8[:], val: const u8[:], overwrite: bool = true) -> bool {
+    return honk_env_set(name, val, if overwrite { 1 } else { 0 }) == 0;
+}
+
+// Parse a `.env` file into process environment variables (default `overwrite = false`
+// so real environment variables always take precedence). Supports `#` comments,
+// optional `export `, single/double quotes, and `\n`/`\r`/`\t`/`\"`/`\\` escapes.
+// Returns `(loaded_count, file_opened)`.
+fn load_dotenv(path: const u8[:] = ".env", overwrite: bool = false) -> i64, bool {
+    var raw: u8[>..] = [];
+    if !read_file(path, raw) { return 0, false; }
+    let ow: i32 = if overwrite { 1 } else { 0 };
+    var loaded: i64 = 0;
+    var i: i64 = 0;
+    while i < raw.len {
+        let ls = i;
+        while i < raw.len && raw[i] != '\n' { i++; }
+        var le = i;
+        if le > ls && raw[le - 1] == '\r' { le--; }
+        if i < raw.len { i++; }
+
+        var p = ls;
+        while p < le && (raw[p] == ' ' || raw[p] == '\t') { p++; }
+        if p >= le || raw[p] == '#' { continue; }
+        if p + 7 <= le && raw[p .. p + 7] == "export " {
+            p = p + 7;
+            while p < le && (raw[p] == ' ' || raw[p] == '\t') { p++; }
+        }
+        var eq: i64 = -1;
+        var k = p;
+        while k < le {
+            if raw[k] == '=' { eq = k; break; }
+            k++;
+        }
+        if eq <= p { continue; }
+        var ke = eq;
+        while ke > p && (raw[ke - 1] == ' ' || raw[ke - 1] == '\t') { ke--; }
+        let key = raw[p..ke];
+        if key.len == 0 { continue; }
+
+        var vs = eq + 1;
+        while vs < le && (raw[vs] == ' ' || raw[vs] == '\t') { vs++; }
+        var vbuf: u8[>..] = [];
+        if vs < le && raw[vs] == '\'' {
+            vs++;
+            var ve = vs;
+            while ve < le && raw[ve] != '\'' { ve++; }
+            vbuf.append(raw[vs..ve]);
+        } else if vs < le && raw[vs] == '"' {
+            vs++;
+            while vs < le && raw[vs] != '"' {
+                if raw[vs] == '\\' && vs + 1 < le {
+                    let nx = raw[vs + 1];
+                    if nx == 'n' { vbuf.push('\n'); vs = vs + 2; continue; }
+                    if nx == 'r' { vbuf.push('\r'); vs = vs + 2; continue; }
+                    if nx == 't' { vbuf.push('\t'); vs = vs + 2; continue; }
+                    if nx == '"' || nx == '\\' { vbuf.push(nx); vs = vs + 2; continue; }
+                }
+                vbuf.push(raw[vs]);
+                vs++;
+            }
+        } else {
+            var ve = le;
+            // Strip inline ` # comment` on unquoted values.
+            var c = vs;
+            while c < ve {
+                if raw[c] == '#' && c > vs && (raw[c - 1] == ' ' || raw[c - 1] == '\t') {
+                    ve = c;
+                    break;
+                }
+                c++;
+            }
+            while ve > vs && (raw[ve - 1] == ' ' || raw[ve - 1] == '\t') { ve--; }
+            vbuf.append(raw[vs..ve]);
+        }
+
+        if honk_env_set(key, vbuf[..], ow) == 0 { loaded++; }
+    }
+    return loaded, true;
+}
+
 // Finalize unstaged 405/404 responses (respects json_errors() mode).
 inline fn resolve_unhandled(ctx: Ctx&) {
     if !ctx.handled && ctx.path_matched && !ctx.responded {

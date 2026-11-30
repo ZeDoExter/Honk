@@ -2183,3 +2183,37 @@ int32_t honk_test_register_fd(int32_t cfd, int32_t with_partial_rx, int32_t forc
 void honk_test_sweep_now(void) {
     sweep_timeouts();
 }
+
+/* Read environment variable `name` into Goose builder `out`.
+ * Returns byte length (>= 0) when present, or -1 when unset/invalid. */
+int64_t honk_env_get(sl_u8_shim name, gs_rref out) {
+    if (!name.data || name.len <= 0 || name.len >= 256) return -1;
+    if (memchr(name.data, 0, (size_t)name.len) || memchr(name.data, '=', (size_t)name.len)) {
+        return -1;
+    }
+    char nbuf[256];
+    memcpy(nbuf, name.data, (size_t)name.len);
+    nbuf[name.len] = '\0';
+    const char *v = getenv(nbuf);
+    if (!v) return -1;
+    int64_t vlen = (int64_t)strlen(v);
+    if (vlen > 0) honk_rref_append(out, v, vlen);
+    return vlen;
+}
+
+/* Set environment variable `name` to `val` (POSIX setenv). Returns 0 or -1. */
+int32_t honk_env_set(sl_u8_shim name, sl_u8_shim val, int32_t overwrite) {
+    if (!name.data || name.len <= 0 || name.len >= 256) return -1;
+    if (val.len < 0 || val.len >= 16384 || (!val.data && val.len > 0)) return -1;
+    if (memchr(name.data, 0, (size_t)name.len) || memchr(name.data, '=', (size_t)name.len)) {
+        return -1;
+    }
+    if (val.len > 0 && memchr(val.data, 0, (size_t)val.len)) return -1;
+    char nbuf[256];
+    memcpy(nbuf, name.data, (size_t)name.len);
+    nbuf[name.len] = '\0';
+    char vbuf[16384];
+    if (val.len > 0) memcpy(vbuf, val.data, (size_t)val.len);
+    vbuf[val.len] = '\0';
+    return setenv(nbuf, vbuf, overwrite ? 1 : 0) == 0 ? 0 : -1;
+}

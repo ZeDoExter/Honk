@@ -59,6 +59,8 @@ extern fn honk_rejected_conns() -> i64;
 extern fn honk_timed_out_conns() -> i64;
 extern fn honk_tx_queued_count() -> i64;
 extern fn honk_shrink_sndbuf(fd: i32);
+extern fn honk_env_get(name: const u8[:], out: u8[>..]&) -> i64;
+extern fn honk_env_set(name: const u8[:], val: const u8[:], overwrite: i32) -> i32;
 
 inline fn write_response(out: u8[>..]&, status: i64, status_text: const u8[:],
                          content_type: const u8[:], body: const u8[:],

@@ -3,6 +3,7 @@
 // so ASan+UBSan builds stay fast and `test_unit_app` never bloats.
 
 import std;
+import os;
 import honk from "..";
 import honk.src.honk_test.honk_test;
 import honk.src.honk_html.honk_html;
@@ -349,10 +350,48 @@ fn verify_metrics_and_trace(t: honk::Tester&) {
     assert(t.status == 200 && m2.req_2xx == 1 && m2.dur_count == 1);
 }
 
+fn verify_env_and_dotenv() {
+    var eb: u8[>..] = [];
+    let _, missing = honk::env("HONK_TEST_UNSET_XYZ", eb);
+    assert(!missing);
+    assert(honk::env_or("HONK_TEST_UNSET_XYZ", "fallback", eb) == "fallback");
+    assert(honk::env_int_or("HONK_TEST_UNSET_XYZ", 8080) == 8080);
+
+    assert(honk::env_set("HONK_TEST_PORT", "9090"));
+    let pv, pok = honk::env("HONK_TEST_PORT", eb);
+    assert(pok && pv == "9090" && honk::env_int_or("HONK_TEST_PORT", 8080) == 9090);
+
+    // Non-overwrite preserves existing env var
+    assert(honk::env_set("HONK_TEST_PORT", "1111", false));
+    assert(honk::env_int_or("HONK_TEST_PORT", 0) == 9090);
+
+    // Missing .env returns (0, false) cleanly
+    let n0, ok0 = honk::load_dotenv("/nonexistent/honk-missing.env");
+    assert(!ok0 && n0 == 0);
+
+    // Write temp .env and test comments, export, quotes, escapes, inline comment, and overwrite=false
+    let p = "/tmp/honk_test_dotenv.env";
+    assert(write_file(p, "# comment\nHONK_TEST_PORT=3000\nexport HONK_TEST_A=hello # trailing\nHONK_TEST_B='single # kept'\nHONK_TEST_C=\"line1\\nline2\"\nHONK_TEST_EMPTY=\n"));
+    let n1, ok1 = honk::load_dotenv(p, false);
+    assert(ok1 && n1 >= 5);
+    // Existing HONK_TEST_PORT must NOT be overwritten when overwrite=false
+    assert(honk::env_int_or("HONK_TEST_PORT", 0) == 9090);
+    assert(honk::env_or("HONK_TEST_A", "", eb) == "hello");
+    assert(honk::env_or("HONK_TEST_B", "", eb) == "single # kept");
+    assert(honk::env_or("HONK_TEST_C", "", eb) == "line1\nline2");
+    let ev, eok = honk::env("HONK_TEST_EMPTY", eb);
+    assert(eok && ev == "");
+
+    // overwrite=true updates existing key
+    let _, ok2 = honk::load_dotenv(p, true);
+    assert(ok2 && honk::env_int_or("HONK_TEST_PORT", 0) == 3000);
+}
+
 fn main() {
     var t = honk::tester();
     verify_html_builder(t);
     verify_password_hashing(t);
     verify_metrics_and_trace(t);
-    print("ALL HONK_HTML + HONK_PW + HONK_METRICS UNIT TESTS PASSED");
+    verify_env_and_dotenv();
+    print("ALL HONK_HTML + HONK_PW + HONK_METRICS + ENV UNIT TESTS PASSED");
 }
