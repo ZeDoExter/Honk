@@ -194,6 +194,27 @@ int32_t hsock_close(int32_t fd) {
     return close(fd) == 0 ? 0 : -1;
 }
 
+/* Non-blocking idle socket liveness check (0 ms poll + MSG_PEEK).
+ * Returns 1 if socket appears open, 0 if peer closed/reset or fd invalid. */
+int32_t hsock_is_alive(int32_t fd) {
+    if (fd < 0) return 0;
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = POLLIN | POLLERR | POLLHUP;
+    pfd.revents = 0;
+    int rc = poll(&pfd, 1, 0);
+    if (rc < 0) return errno == EINTR ? 1 : 0;
+    if (rc == 0) return 1;
+    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return 0;
+    if (pfd.revents & POLLIN) {
+        uint8_t b = 0;
+        ssize_t n = recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (n == 0) return 0;
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return 0;
+    }
+    return 1;
+}
+
 /* --- Shared Client TLS 1.2/1.3 (runtime dlopen(libssl.so.3), zero -dev headers) --- */
 
 /* Frozen OpenSSL 1.1 / 3.x public ABI constants (<openssl/ssl.h>, <openssl/x509_vfy.h>). */

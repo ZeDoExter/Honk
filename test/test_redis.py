@@ -64,6 +64,8 @@ class MiniRedis:
 
     def handle(self, conn, tls_ctx=None):
         rfile = None
+        authed = 0
+        cur_db = 0
         try:
             if tls_ctx is not None:
                 conn = tls_ctx.wrap_socket(conn, server_side=True)
@@ -77,12 +79,21 @@ class MiniRedis:
                     conn.sendall(b"+PONG\r\n")
                 elif op == b"AUTH":
                     pw = cmd[-1]
-                    conn.sendall(b"+OK\r\n" if pw == b"s3cr3t" else b"-WRONGPASS bad\r\n")
+                    if pw == b"s3cr3t":
+                        authed = 1
+                        conn.sendall(b"+OK\r\n")
+                    else:
+                        conn.sendall(b"-WRONGPASS bad\r\n")
                 elif op == b"SELECT":
+                    cur_db = int(cmd[1])
                     conn.sendall(b"+OK\r\n")
                 elif op == b"GET":
                     k = cmd[1]
-                    if k == b"__split__":
+                    if k == b"__drop_mid__":
+                        return
+                    elif k == b"__state__":
+                        conn.sendall(enc_bulk(f"auth={authed}|db={cur_db}".encode()))
+                    elif k == b"__split__":
                         payload = enc_bulk(b"trickled-response-ok")
                         for i in range(0, len(payload), 3):
                             conn.sendall(payload[i:i + 3])

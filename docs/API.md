@@ -169,7 +169,8 @@ helpers compile away completely so minimal binaries stay `~150 KiB`.
 |---|---|
 | `honk_redis::redis_connect(host, port = 6379, timeout_ms = 3000, ca_file = "") -> Redis, bool` | TCP, TLS (`"rediss://host"` with strict CA + hostname/IP SAN verify), or `"unix:/path.sock"` (open 1 per worker after `honk::workers()`) |
 | `honk_redis::redis_connect_tls(host, port = 6379, ca_file = "", timeout_ms = 3000, verify = true) -> Redis, bool` | Explicit TLS 1.2/1.3 connect (accepts `"host"` or `"rediss://host"`, optional custom CA PEM) |
-| `r.ping()`, `r.auth(pw)`, `r.auth_user(u, pw)`, `r.select_db(db)`, `r.redis_close()` | Connection lifecycle + Redis 6+ ACL auth |
+| `r.ping()`, `r.auth(pw)`, `r.auth_user(u, pw)`, `r.select_db(db)`, `r.redis_close()` | Connection lifecycle + Redis 6+ ACL auth (remembered across reconnects) |
+| `r.redis_reconnect()`, `r.redis_ensure_connected()` | Clean reconnect replaying `AUTH` + `SELECT`; fast-path `poll(0)` liveness check (pre-send recovery, never silently retries mid-flight writes) |
 | `r.get(k, out)`, `r.set(k, v, ex_sec = 0)`, `r.set_nx(k, v, ex_sec = 0)`, `r.del(k)`, `r.exists(k)`, `r.expire(k, s)`, `r.ttl(k)` | Binary-safe KV, TTL, atomic `SET NX` locks |
 | `r.incr(k)`, `r.incr_by(k, d)`, `r.hset(k, f, v)`, `r.hget(k, f, out)`, `r.lpush`/`rpush`/`lpop` | Counters, hashes, lists |
 | `r.publish(ch, msg)`, `r.subscribe(ch)`, `r.unsubscribe(ch)`, `r.next_message(ch_out, msg_out, timeout_ms = 1000)` | Pub/Sub (`1` msg, `0` timeout, `-1` err) |
@@ -181,6 +182,7 @@ helpers compile away completely so minimal binaries stay `~150 KiB`.
 |---|---|
 | `honk_pg::pg_connect(host, port, user, pw, db, timeout_ms = 5000, sslmode = "disable", ca_file = "") -> Pg, bool` | TCP or `"unix:/path.sock"`; `sslmode`: `"disable"` / `"require"` / `"verify-full"` (`SSLRequest` + TLS 1.2/1.3); Trust, Cleartext, RFC 7677 `SCRAM-SHA-256` |
 | `honk_pg::pg_connect_tls(host, port, user, pw, db, ca_file = "", timeout_ms = 5000) -> Pg, bool` | Cloud DB shorthand (`sslmode="verify-full"`, OS CA store or custom `ca_file`, strict hostname/IP SAN) |
+| `pg.pg_ping()`, `pg.pg_reconnect()`, `pg.pg_ensure_connected()` | Round-trip `Sync`->`ReadyForQuery` readiness probe + safe pre-send reconnect (never silently retries mid-flight writes) |
 | `pg.pg_close()` / `pg.pg_last_error()` | Sends clean `'X'` Terminate + closes fd / last backend error message |
 | `honk_pg::pg_params(buf)` + `p.add(str \| i64 \| bool)` / `p.add_null()` | Parameter collector (`$1..$32`, zero SQL injection) |
 | `pg.pg_exec(sql)` / `pg.pg_exec_params(sql, p)` | Parameterized DDL/DML via Extended Query Protocol (`Parse`/`Bind`/`Execute`/`Sync`) |

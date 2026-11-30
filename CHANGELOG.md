@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.1.4 — Resilient `postgres/` & `redis/` (Auto-Reconnect & `pg_ping`)
+
+- **Liveness check (`src/shim/honk_sock_shim.c`)**: added non-blocking
+  `hsock_is_alive(fd)` (`0 ms` `poll` + `MSG_PEEK | MSG_DONTWAIT`) to detect
+  dropped idle connections before sending fresh commands.
+- **PostgreSQL (`postgres/honk_pg.goose`)**: added `pg.pg_ping()` (lightweight
+  `Sync` -> `ReadyForQuery` probe for Kubernetes `/health/ready`),
+  `pg.pg_reconnect()`, and `pg.pg_ensure_connected()`. Queries automatically
+  reconnect once *before* sending if the idle socket was already dropped, drop
+  broken handles cleanly on mid-flight I/O errors (never silently retrying
+  non-idempotent writes), and leak zero fds/OpenSSL objects under LSan.
+- **Redis (`redis/honk_redis.goose`)**: added `r.redis_reconnect()` and
+  `r.redis_ensure_connected()` with automatic replay of stored `AUTH` and
+  `SELECT` state over both TCP and TLS (`rediss://`).
+
 ## v1.1.3 — Fast `./honk setup` (~2s Prebuilt Goose + SHA-256 Verification)
 
 - **Fast onboarding (`honk.py`)**: `./honk setup` on Linux `x86_64` now

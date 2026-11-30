@@ -58,7 +58,16 @@ fn main() {
     // 5. SQL error surfaces cleanly in pg_last_error() and connection remains usable after ReadyForQuery
     assert(!pg.pg_exec("SELECT * FROM __fail__"));
     assert(pg.pg_last_error() == "relation \"__fail__\" does not exist");
+    assert(pg.pg_ping());
     assert(pg.pg_exec("SELECT 1"));
+
+    // 5b. Resilience: mid-flight server drop fails once (never silently retries writes),
+    // then next query auto-reconnects cleanly; explicit pg_reconnect + pg_ping also work.
+    assert(!pg.pg_exec("SELECT '__drop_mid__'"));
+    assert(pg.pg_exec("SELECT 1"));
+    assert(pg.pg_ping());
+    assert(pg.pg_reconnect());
+    assert(pg.pg_ping());
 
     pg.pg_close();
 
@@ -74,8 +83,13 @@ fn main() {
     // 7. Cloud DB TLS: SSLRequest ('S') + TLS 1.2/1.3 + SCRAM-SHA-256 + verify-full (IP & DNS SNI)
     var tpg, tok = honk_pg::pg_connect_tls("127.0.0.1", tls_port, "ada", "s3cr3t-pg!", "appdb", ca_pem, 3000);
     assert(tok);
+    assert(tpg.pg_ping());
     let tj, tjok = tpg.pg_query_json("SELECT * FROM items", out);
     assert(tjok && tj == "[{\"id\":1,\"title\":\"Ada\",\"done\":true,\"score\":9.5,\"meta\":{\"k\":1},\"note\":null},{\"id\":2,\"title\":\"Bob \\\"B\\\"\",\"done\":false,\"score\":0.25,\"meta\":[1,2],\"note\":\"ok\"}]");
+    // TLS server-drop recovery (zero fd/OpenSSL leaks under LSan)
+    assert(!tpg.pg_exec("SELECT '__drop_mid__'"));
+    assert(tpg.pg_ensure_connected());
+    assert(tpg.pg_ping());
     assert(tpg.pg_exec("SELECT 1"));
     tpg.pg_close();
 

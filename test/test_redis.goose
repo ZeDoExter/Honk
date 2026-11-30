@@ -100,6 +100,16 @@ fn main() {
     assert(!err_ok);
     assert(r.ping());
 
+    // 4b. Resilience: mid-flight server drop fails once (never silently retries),
+    // then next call auto-reconnects AND replays AUTH + SELECT cleanly!
+    let _, drop_ok = r.get("__drop_mid__", out);
+    assert(!drop_ok);
+    let st_v, st_ok = r.get("__state__", out);
+    assert(st_ok && st_v == "auth=1|db=1");
+    assert(r.redis_reconnect());
+    let st_v2, st_ok2 = r.get("__state__", out);
+    assert(st_ok2 && st_v2 == "auth=1|db=1");
+
     r.redis_close();
 
     // 5. Unix domain socket connection
@@ -119,16 +129,23 @@ fn main() {
     assert(!badok);
     rbad.redis_close();
 
-    // 7. Redis TLS (`rediss://` + `redis_connect_tls`, IP SAN + DNS SNI + fail-closed)
+    // 7. Redis TLS (`rediss://` + `redis_connect_tls`, IP SAN + DNS SNI + reconnect + fail-closed)
     var rt, rtok = honk_redis::redis_connect("rediss://127.0.0.1", tls_port, 3000, ca_pem);
     assert(rtok);
     assert(rt.ping());
     assert(rt.auth("s3cr3t"));
+    assert(rt.select_db(3));
     assert(rt.set("tls_k", "tls_v", 60));
     let tv, tvok = rt.get("tls_k", out);
     assert(tvok && tv == "tls_v");
     let tc, tcok = rt.incr("tls_hits");
     assert(tcok && tc == 1);
+    // TLS server-drop recovery replays AUTH + SELECT cleanly (zero leaks under LSan)
+    let _, tdrop_ok = rt.get("__drop_mid__", out);
+    assert(!tdrop_ok);
+    assert(rt.redis_ensure_connected());
+    let tst, tstok = rt.get("__state__", out);
+    assert(tstok && tst == "auth=1|db=3");
     rt.redis_close();
 
     // DNS SNI (`localhost`) via redis_connect_tls

@@ -206,7 +206,9 @@ class MiniPostgres:
                     else:
                         send_msg(conn, b"n", b"")
                 elif tag == b"E":
-                    if "__fail__" in cur_sql:
+                    if "__drop_mid__" in cur_sql:
+                        return
+                    elif "__fail__" in cur_sql:
                         send_error(conn, 'relation "__fail__" does not exist')
                     elif cur_sql.startswith("INSERT INTO items"):
                         assert cur_params == ['hello "world"', "42", "true", None], cur_params
@@ -242,6 +244,8 @@ class MiniPostgres:
                         send_msg(conn, b"C", b"OK\x00")
                 elif tag == b"S":
                     send_msg(conn, b"Z", b"I")
+                    if "__drop__" in cur_sql:
+                        return
         except (OSError, EOFError, ssl.SSLError):
             pass
         finally:

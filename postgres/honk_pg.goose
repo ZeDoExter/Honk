@@ -25,6 +25,7 @@ extern fn hsock_connect_unix(path: const u8[:], timeout_ms: i32) -> i32;
 extern fn hsock_send_all(fd: i32, data: const u8[:], timeout_ms: i32) -> i64;
 extern fn hsock_recv_some(fd: i32, out: u8[>..]&, max_bytes: i64, timeout_ms: i32) -> i64;
 extern fn hsock_close(fd: i32) -> i32;
+extern fn hsock_is_alive(fd: i32) -> i32;
 extern fn hsock_tls_upgrade(fd: i32, host: const u8[:], ca_file: const u8[:], verify_mode: i32, timeout_ms: i32) -> i64;
 extern fn hsock_tls_err() -> i32;
 extern fn hsock_tls_send_all(handle: i64, data: const u8[:], timeout_ms: i32) -> i64;
@@ -48,11 +49,29 @@ struct Pg {
     fd: i32,
     tls: i64,
     timeout_ms: i32,
+    port: i32,
+    ssl_mode: i32, // 0=disable, 1=require, 2=verify-full
     rx: u8[4096],
     rx_pos: i64,
     rx_len: i64,
     err_buf: u8[256],
     err_len: i64,
+    host_buf: u8[256],
+    host_len: i64,
+    user_buf: u8[128],
+    user_len: i64,
+    pw_buf: u8[128],
+    pw_len: i64,
+    db_buf: u8[128],
+    db_len: i64,
+    ca_buf: u8[256],
+    ca_len: i64,
+}
+
+fn pg_copy_cfg(dst: u8[:], src: const u8[:]) -> i64 {
+    let n = if src.len > dst.len { dst.len } else { src.len };
+    for i in n { dst[i] = src[i]; }
+    return n;
 }
 
 fn pg_set_err(pg: Pg&, msg: const u8[:]) {
@@ -322,47 +341,42 @@ fn pg_scram_sha256(pg: Pg&, password: const u8[:]) -> bool {
 
 // --- Connection lifecycle ---
 
-// Connect to PostgreSQL over TCP (`"127.0.0.1"`, 5432) or Unix socket
-// (`"unix:/var/run/postgresql/.s.PGSQL.5432"`, 0). Authenticates via Trust,
-// CleartextPassword, or SCRAM-SHA-256.
-//
-// `sslmode`: `"disable"` (default, plain TCP), `"require"` (TLS 1.2/1.3 via
-// SSLRequest without CA verify), or `"verify-full"` (TLS 1.2/1.3 + strict CA
-// and hostname/IP SAN verification; `ca_file == ""` uses OS default CA store).
-fn pg_connect(host: const u8[:], port: i32, user: const u8[:], password: const u8[:],
-              database: const u8[:], timeout_ms: i32 = 5000,
-              sslmode: const u8[:] = "disable", ca_file: const u8[:] = "") -> Pg, bool {
-    var pg = Pg {
-        fd: -1, tls: 0, timeout_ms: timeout_ms,
-        rx: [0; 4096], rx_pos: 0, rx_len: 0,
-        err_buf: [0; 256], err_len: 0,
-    };
-    var use_tls = false;
-    var verify_mode: i32 = 1;
-    if sslmode == "disable" {
-        use_tls = false;
-    } else if sslmode == "require" {
-        use_tls = true;
-        verify_mode = 0;
-    } else if sslmode == "verify-full" {
-        use_tls = true;
-        verify_mode = 1;
-    } else {
-        pg_set_err(pg, "invalid sslmode (use disable, require, or verify-full)");
-        return pg, false;
+// Drop underlying TLS/fd immediately without sending Terminate (used on broken pipe).
+fn pg_drop_conn(pg: Pg&) {
+    if pg.tls != 0 {
+        hsock_tls_close(pg.tls);
+        pg.tls = 0;
     }
+    if pg.fd >= 0 {
+        hsock_close(pg.fd);
+        pg.fd = -1;
+    }
+    pg.rx_pos = 0;
+    pg.rx_len = 0;
+}
+
+// Open/reopen connection using stored credentials in `pg`.
+fn pg_dial_into(pg: Pg&) -> bool {
+    pg_drop_conn(pg);
+    let host = pg.host_buf[..pg.host_len];
+    let user = pg.user_buf[..pg.user_len];
+    let password = pg.pw_buf[..pg.pw_len];
+    let database = pg.db_buf[..pg.db_len];
+    let ca_file = pg.ca_buf[..pg.ca_len];
+    let use_tls = pg.ssl_mode != 0;
+    let verify_mode: i32 = if pg.ssl_mode == 2 { 1 } else { 0 };
 
     let is_unix = host.len > 5 && host[..5] == "unix:";
     if is_unix {
         if use_tls {
             pg_set_err(pg, "tls not supported on unix sockets");
-            return pg, false;
+            return false;
         }
-        pg.fd = hsock_connect_unix(host[5..], timeout_ms);
+        pg.fd = hsock_connect_unix(host[5..], pg.timeout_ms);
     } else {
-        pg.fd = hsock_connect_tcp(host, port, timeout_ms);
+        pg.fd = hsock_connect_tcp(host, pg.port, pg.timeout_ms);
     }
-    if pg.fd < 0 { pg_set_err(pg, "connect failed"); return pg, false; }
+    if pg.fd < 0 { pg_set_err(pg, "connect failed"); return false; }
 
     if use_tls {
         // PostgreSQL SSLRequest: len=8 (BE32) + code=80877103 (0x04d2162f).
@@ -371,30 +385,29 @@ fn pg_connect(host: const u8[:], port: i32, user: const u8[:], password: const u
         push_be32(sreq, 80877103);
         if !pg_send_raw(pg, sreq[..]) {
             pg_set_err(pg, "sslrequest send failed");
-            pg_close(pg);
-            return pg, false;
+            pg_drop_conn(pg);
+            return false;
         }
         var srep: u8[>..] = [];
         if !pg_read_exact(pg, 1, srep) {
             pg_set_err(pg, "sslrequest read failed");
-            pg_close(pg);
-            return pg, false;
+            pg_drop_conn(pg);
+            return false;
         }
         if srep[0] != 'S' {
             pg_set_err(pg, if srep[0] == 'N' { "server does not support tls" } else { "unexpected sslrequest response" });
-            pg_close(pg);
-            return pg, false;
+            pg_drop_conn(pg);
+            return false;
         }
-        pg.tls = hsock_tls_upgrade(pg.fd, host, ca_file, verify_mode, timeout_ms);
+        pg.tls = hsock_tls_upgrade(pg.fd, host, ca_file, verify_mode, pg.timeout_ms);
         if pg.tls == 0 {
             let te = hsock_tls_err();
             if te == 1 { pg_set_err(pg, "tls unavailable (libssl.so.3 not found)"); }
             else if te == 2 { pg_set_err(pg, "tls ca load failed"); }
             else if te == 4 { pg_set_err(pg, "tls certificate verification failed"); }
             else { pg_set_err(pg, "tls handshake failed"); }
-            hsock_close(pg.fd);
-            pg.fd = -1;
-            return pg, false;
+            pg_drop_conn(pg);
+            return false;
         }
     }
 
@@ -406,22 +419,22 @@ fn pg_connect(host: const u8[:], port: i32, user: const u8[:], password: const u
     su.push(0);
     if !pg_send_msg(pg, 0, su[..]) {
         pg_set_err(pg, "startup send failed");
-        pg_close(pg);
-        return pg, false;
+        pg_drop_conn(pg);
+        return false;
     }
 
     // Startup handshake loop until ReadyForQuery ('Z').
     var m: u8[>..] = [];
     while true {
         let tag, off, mlen, ok = pg_read_msg(pg, m);
-        if !ok { pg_set_err(pg, "startup read failed"); pg_close(pg); return pg, false; }
+        if !ok { pg_set_err(pg, "startup read failed"); pg_drop_conn(pg); return false; }
         let body = m[off .. off + mlen];
         if tag == 'E' {
             pg_extract_err(pg, body);
-            pg_close(pg);
-            return pg, false;
+            pg_drop_conn(pg);
+            return false;
         } else if tag == 'R' {
-            if mlen < 4 { pg_set_err(pg, "short auth msg"); pg_close(pg); return pg, false; }
+            if mlen < 4 { pg_set_err(pg, "short auth msg"); pg_drop_conn(pg); return false; }
             let acode = read_be32(body, 0);
             if acode == 0 {
                 // AuthenticationOk
@@ -432,8 +445,8 @@ fn pg_connect(host: const u8[:], port: i32, user: const u8[:], password: const u
                 pw_body.push(0);
                 if !pg_send_msg(pg, 'p', pw_body[..]) {
                     pg_set_err(pg, "password send failed");
-                    pg_close(pg);
-                    return pg, false;
+                    pg_drop_conn(pg);
+                    return false;
                 }
             } else if acode == 10 {
                 // AuthenticationSASL: check "SCRAM-SHA-256" is offered.
@@ -447,24 +460,64 @@ fn pg_connect(host: const u8[:], port: i32, user: const u8[:], password: const u
                 }
                 if !has_scram {
                     pg_set_err(pg, "server did not offer SCRAM-SHA-256");
-                    pg_close(pg);
-                    return pg, false;
+                    pg_drop_conn(pg);
+                    return false;
                 }
                 if !pg_scram_sha256(pg, password) {
-                    pg_close(pg);
-                    return pg, false;
+                    pg_drop_conn(pg);
+                    return false;
                 }
             } else {
                 pg_set_err(pg, "unsupported postgres auth method");
-                pg_close(pg);
-                return pg, false;
+                pg_drop_conn(pg);
+                return false;
             }
         } else if tag == 'Z' {
-            return pg, true;
+            return true;
         }
         // Ignore 'S' (ParameterStatus), 'K' (BackendKeyData), 'N' (NoticeResponse).
     }
-    return pg, false;
+    return false;
+}
+
+// Connect to PostgreSQL over TCP (`"127.0.0.1"`, 5432) or Unix socket
+// (`"unix:/var/run/postgresql/.s.PGSQL.5432"`, 0). Authenticates via Trust,
+// CleartextPassword, or SCRAM-SHA-256.
+//
+// `sslmode`: `"disable"` (default, plain TCP), `"require"` (TLS 1.2/1.3 via
+// SSLRequest without CA verify), or `"verify-full"` (TLS 1.2/1.3 + strict CA
+// and hostname/IP SAN verification; `ca_file == ""` uses OS default CA store).
+fn pg_connect(host: const u8[:], port: i32, user: const u8[:], password: const u8[:],
+              database: const u8[:], timeout_ms: i32 = 5000,
+              sslmode: const u8[:] = "disable", ca_file: const u8[:] = "") -> Pg, bool {
+    var pg = Pg {
+        fd: -1, tls: 0, timeout_ms: timeout_ms, port: port, ssl_mode: 0,
+        rx: [0; 4096], rx_pos: 0, rx_len: 0,
+        err_buf: [0; 256], err_len: 0,
+        host_buf: [0; 256], host_len: 0,
+        user_buf: [0; 128], user_len: 0,
+        pw_buf: [0; 128], pw_len: 0,
+        db_buf: [0; 128], db_len: 0,
+        ca_buf: [0; 256], ca_len: 0,
+    };
+    if sslmode == "disable" {
+        pg.ssl_mode = 0;
+    } else if sslmode == "require" {
+        pg.ssl_mode = 1;
+    } else if sslmode == "verify-full" {
+        pg.ssl_mode = 2;
+    } else {
+        pg_set_err(pg, "invalid sslmode (use disable, require, or verify-full)");
+        return pg, false;
+    }
+    pg.host_len = pg_copy_cfg(pg.host_buf[..], host);
+    pg.user_len = pg_copy_cfg(pg.user_buf[..], user);
+    pg.pw_len   = pg_copy_cfg(pg.pw_buf[..], password);
+    pg.db_len   = pg_copy_cfg(pg.db_buf[..], database);
+    pg.ca_len   = pg_copy_cfg(pg.ca_buf[..], ca_file);
+
+    let ok = pg_dial_into(pg);
+    return pg, ok;
 }
 
 // Shorthand for cloud PostgreSQL (Supabase, Neon, RDS): `sslmode="verify-full"`.
@@ -474,20 +527,47 @@ inline fn pg_connect_tls(host: const u8[:], port: i32, user: const u8[:], passwo
     return pg_connect(host, port, user, password, database, timeout_ms, "verify-full", ca_file);
 }
 
+// Force a clean reconnect using the stored connection parameters.
+fn pg_reconnect(pg: Pg&) -> bool {
+    pg.err_len = 0;
+    return pg_dial_into(pg);
+}
+
+// Fast-path liveness check (`poll(0)` + `MSG_PEEK`); reconnects once if socket was dropped.
+fn pg_ensure_connected(pg: Pg&) -> bool {
+    if pg.fd >= 0 && hsock_is_alive(pg.fd) == 1 { return true; }
+    return pg_reconnect(pg);
+}
+
+// Lightweight round-trip health check (`Sync` -> `ReadyForQuery`), ideal for K8s `/health/ready`.
+fn pg_ping(pg: Pg&) -> bool {
+    if pg.fd < 0 { return false; }
+    var empty: u8[1] = [0; 1];
+    if !pg_send_msg(pg, 'S', empty[..0]) {
+        pg_drop_conn(pg);
+        return false;
+    }
+    var m: u8[>..] = [];
+    while true {
+        let tag, off, mlen, ok = pg_read_msg(pg, m);
+        if !ok { pg_drop_conn(pg); return false; }
+        if tag == 'E' {
+            pg_extract_err(pg, m[off .. off + mlen]);
+            return false;
+        } else if tag == 'Z' {
+            return true;
+        }
+    }
+    return false;
+}
+
 fn pg_close(pg: Pg&) {
     if pg.fd >= 0 {
         // Best-effort Terminate ('X') message before closing.
         var empty: u8[1] = [0; 1];
         pg_send_msg(pg, 'X', empty[..0]);
-        if pg.tls != 0 {
-            hsock_tls_close(pg.tls);
-            pg.tls = 0;
-        }
-        hsock_close(pg.fd);
-        pg.fd = -1;
     }
-    pg.rx_pos = 0;
-    pg.rx_len = 0;
+    pg_drop_conn(pg);
 }
 
 // --- Extended Query Protocol (parameterized $1, $2, ... — zero SQL injection) ---
@@ -603,11 +683,14 @@ inline fn add_null(p: PgParams&) {
 }
 
 // Execute a parameterized SQL statement (DDL/DML; discards rows). Returns true on success.
+// Reconnects once ONLY before sending if the idle socket was already dropped (never retries mid-flight).
 fn pg_exec_params(pg: Pg&, sql: const u8[:], p: PgParams&) -> bool {
     pg.err_len = 0;
+    if !pg_ensure_connected(pg) { return false; }
     var wire: u8[>..] = [];
     pg_append_extended_req(wire, sql, p.buf[..], p.offs[..p.n], p.lens[..p.n], false);
     if !pg_send_raw(pg, wire[..]) {
+        pg_drop_conn(pg);
         pg_set_err(pg, "send query failed");
         return false;
     }
@@ -615,7 +698,7 @@ fn pg_exec_params(pg: Pg&, sql: const u8[:], p: PgParams&) -> bool {
     var m: u8[>..] = [];
     while true {
         let tag, off, mlen, ok = pg_read_msg(pg, m);
-        if !ok { pg_set_err(pg, "read query reply failed"); return false; }
+        if !ok { pg_drop_conn(pg); pg_set_err(pg, "read query reply failed"); return false; }
         if tag == 'E' {
             pg_extract_err(pg, m[off .. off + mlen]);
             ok_all = false;
@@ -636,9 +719,11 @@ fn pg_exec(pg: Pg&, sql: const u8[:]) -> bool {
 // object `{...}` when `single == true`). Returns `(json_slice, row_count, ok)`.
 fn pg_query_json_core(pg: Pg&, sql: const u8[:], p: PgParams&, out: u8[>..]&, single: bool) -> const u8[:], i64, bool {
     pg.err_len = 0;
+    if !pg_ensure_connected(pg) { return "", 0, false; }
     var wire: u8[>..] = [];
     pg_append_extended_req(wire, sql, p.buf[..], p.offs[..p.n], p.lens[..p.n], true);
     if !pg_send_raw(pg, wire[..]) {
+        pg_drop_conn(pg);
         pg_set_err(pg, "send query failed");
         return "", 0, false;
     }
@@ -657,7 +742,7 @@ fn pg_query_json_core(pg: Pg&, sql: const u8[:], p: PgParams&, out: u8[>..]&, si
 
     while true {
         let tag, off, mlen, ok = pg_read_msg(pg, m);
-        if !ok { pg_set_err(pg, "read query reply failed"); return "", 0, false; }
+        if !ok { pg_drop_conn(pg); pg_set_err(pg, "read query reply failed"); return "", 0, false; }
         let body = m[off .. off + mlen];
         if tag == 'E' {
             pg_extract_err(pg, body);

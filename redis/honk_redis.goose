@@ -20,6 +20,7 @@ extern fn hsock_connect_unix(path: const u8[:], timeout_ms: i32) -> i32;
 extern fn hsock_send_all(fd: i32, data: const u8[:], timeout_ms: i32) -> i64;
 extern fn hsock_recv_some(fd: i32, out: u8[>..]&, max_bytes: i64, timeout_ms: i32) -> i64;
 extern fn hsock_close(fd: i32) -> i32;
+extern fn hsock_is_alive(fd: i32) -> i32;
 extern fn hsock_tls_upgrade(fd: i32, host: const u8[:], ca_file: const u8[:], verify_mode: i32, timeout_ms: i32) -> i64;
 extern fn hsock_tls_send_all(handle: i64, data: const u8[:], timeout_ms: i32) -> i64;
 extern fn hsock_tls_recv_some(handle: i64, out: u8[>..]&, max_bytes: i64, timeout_ms: i32) -> i64;
@@ -44,44 +45,40 @@ struct Redis {
     fd: i32,
     tls: i64,
     timeout_ms: i32,
+    port: i32,
+    use_tls: bool,
+    verify_tls: bool,
+    has_auth: bool,
+    selected_db: i64, // -1 = default DB 0
     rx: u8[4096],
     rx_pos: i64,
     rx_len: i64,
+    host_buf: u8[256],
+    host_len: i64,
+    ca_buf: u8[256],
+    ca_len: i64,
+    auth_user_buf: u8[64],
+    auth_user_len: i64,
+    auth_pw_buf: u8[128],
+    auth_pw_len: i64,
 }
 
-// Connect to Redis over TLS 1.2/1.3 (accepts `"upstash.io"` or `"rediss://upstash.io"`).
-// `verify == true` (default) enforces strict CA + hostname/IP SAN verification.
-fn redis_connect_tls(host: const u8[:], port: i32 = 6379, ca_file: const u8[:] = "",
-                     timeout_ms: i32 = 3000, verify: bool = true) -> Redis, bool {
-    var r = Redis { fd: -1, tls: 0, timeout_ms: timeout_ms, rx: [0; 4096], rx_pos: 0, rx_len: 0 };
-    let h = if host.len > 9 && host[..9] == "rediss://" { host[9..] } else { host };
-    if h.len == 0 || (h.len > 5 && h[..5] == "unix:") { return r, false; }
-    r.fd = hsock_connect_tcp(h, port, timeout_ms);
-    if r.fd < 0 { return r, false; }
-    let vmode: i32 = if verify { 1 } else { 0 };
-    r.tls = hsock_tls_upgrade(r.fd, h, ca_file, vmode, timeout_ms);
-    if r.tls == 0 {
-        hsock_close(r.fd);
-        r.fd = -1;
-        return r, false;
-    }
-    return r, true;
+fn rd_copy_cfg(dst: u8[:], src: const u8[:]) -> i64 {
+    let n = if src.len > dst.len { dst.len } else { src.len };
+    for i in n { dst[i] = src[i]; }
+    return n;
 }
 
-// Connect to Redis over TCP (`"127.0.0.1"`, 6379), TLS (`"rediss://host"`, 6379),
-// or Unix socket (`"unix:/var/run/redis/redis.sock"`, 0).
-fn redis_connect(host: const u8[:], port: i32 = 6379, timeout_ms: i32 = 3000,
-                 ca_file: const u8[:] = "") -> Redis, bool {
-    if host.len > 9 && host[..9] == "rediss://" {
-        return redis_connect_tls(host[9..], port, ca_file, timeout_ms, true);
-    }
-    var r = Redis { fd: -1, tls: 0, timeout_ms: timeout_ms, rx: [0; 4096], rx_pos: 0, rx_len: 0 };
-    if host.len > 5 && host[..5] == "unix:" {
-        r.fd = hsock_connect_unix(host[5..], timeout_ms);
-    } else {
-        r.fd = hsock_connect_tcp(host, port, timeout_ms);
-    }
-    return r, r.fd >= 0;
+fn rd_empty(timeout_ms: i32, port: i32, use_tls: bool, verify_tls: bool) -> Redis {
+    return Redis {
+        fd: -1, tls: 0, timeout_ms: timeout_ms, port: port,
+        use_tls: use_tls, verify_tls: verify_tls, has_auth: false, selected_db: -1,
+        rx: [0; 4096], rx_pos: 0, rx_len: 0,
+        host_buf: [0; 256], host_len: 0,
+        ca_buf: [0; 256], ca_len: 0,
+        auth_user_buf: [0; 64], auth_user_len: 0,
+        auth_pw_buf: [0; 128], auth_pw_len: 0,
+    };
 }
 
 fn redis_close(r: Redis&) {
@@ -95,6 +92,57 @@ fn redis_close(r: Redis&) {
     }
     r.rx_pos = 0;
     r.rx_len = 0;
+}
+
+fn rd_dial_raw(r: Redis&) -> bool {
+    redis_close(r);
+    let h = r.host_buf[..r.host_len];
+    if h.len == 0 { return false; }
+    if r.use_tls {
+        if h.len > 5 && h[..5] == "unix:" { return false; }
+        r.fd = hsock_connect_tcp(h, r.port, r.timeout_ms);
+        if r.fd < 0 { return false; }
+        let vmode: i32 = if r.verify_tls { 1 } else { 0 };
+        r.tls = hsock_tls_upgrade(r.fd, h, r.ca_buf[..r.ca_len], vmode, r.timeout_ms);
+        if r.tls == 0 {
+            hsock_close(r.fd);
+            r.fd = -1;
+            return false;
+        }
+        return true;
+    }
+    if h.len > 5 && h[..5] == "unix:" {
+        r.fd = hsock_connect_unix(h[5..], r.timeout_ms);
+    } else {
+        r.fd = hsock_connect_tcp(h, r.port, r.timeout_ms);
+    }
+    return r.fd >= 0;
+}
+
+// Connect to Redis over TLS 1.2/1.3 (accepts `"upstash.io"` or `"rediss://upstash.io"`).
+// `verify == true` (default) enforces strict CA + hostname/IP SAN verification.
+fn redis_connect_tls(host: const u8[:], port: i32 = 6379, ca_file: const u8[:] = "",
+                     timeout_ms: i32 = 3000, verify: bool = true) -> Redis, bool {
+    var r = rd_empty(timeout_ms, port, true, verify);
+    let h = if host.len > 9 && host[..9] == "rediss://" { host[9..] } else { host };
+    r.host_len = rd_copy_cfg(r.host_buf[..], h);
+    r.ca_len = rd_copy_cfg(r.ca_buf[..], ca_file);
+    let ok = rd_dial_raw(r);
+    return r, ok;
+}
+
+// Connect to Redis over TCP (`"127.0.0.1"`, 6379), TLS (`"rediss://host"`, 6379),
+// or Unix socket (`"unix:/var/run/redis/redis.sock"`, 0).
+fn redis_connect(host: const u8[:], port: i32 = 6379, timeout_ms: i32 = 3000,
+                 ca_file: const u8[:] = "") -> Redis, bool {
+    if host.len > 9 && host[..9] == "rediss://" {
+        return redis_connect_tls(host[9..], port, ca_file, timeout_ms, true);
+    }
+    var r = rd_empty(timeout_ms, port, false, false);
+    r.host_len = rd_copy_cfg(r.host_buf[..], host);
+    r.ca_len = rd_copy_cfg(r.ca_buf[..], ca_file);
+    let ok = rd_dial_raw(r);
+    return r, ok;
 }
 
 // --- buffered socket reader (16 KiB recv chunks stashed in r.rx) ---
@@ -276,17 +324,76 @@ fn resp_skip(r: Redis&, timeout_ms: i32) -> bool {
     return true;
 }
 
-// Send a pre-encoded RESP2 command buffer and read one reply into `out`.
-fn raw_cmd(r: Redis&, wire: const u8[:], out: u8[>..]&) -> RespReply {
+fn raw_cmd_direct(r: Redis&, wire: const u8[:], out: u8[>..]&) -> RespReply {
+    if r.fd < 0 {
+        return RespReply { kind: RESP_ERR_IO, int_val: 0, off: 0, len: 0 };
+    }
     let sent = if r.tls != 0 {
         hsock_tls_send_all(r.tls, wire, r.timeout_ms)
     } else {
         hsock_send_all(r.fd, wire, r.timeout_ms)
     };
     if sent != wire.len {
+        redis_close(r);
         return RespReply { kind: RESP_ERR_IO, int_val: 0, off: 0, len: 0 };
     }
-    return resp_read_one(r, out, r.timeout_ms);
+    let rep = resp_read_one(r, out, r.timeout_ms);
+    if rep.kind == RESP_ERR_IO {
+        redis_close(r);
+    }
+    return rep;
+}
+
+// Reconnect using stored host/port/TLS config and replay AUTH + SELECT if previously set.
+fn redis_reconnect(r: Redis&) -> bool {
+    if !rd_dial_raw(r) { return false; }
+    if r.has_auth {
+        var w: u8[>..] = [];
+        if r.auth_user_len > 0 {
+            resp_start(w, 3);
+            resp_arg(w, "AUTH");
+            resp_arg(w, r.auth_user_buf[..r.auth_user_len]);
+            resp_arg(w, r.auth_pw_buf[..r.auth_pw_len]);
+        } else {
+            resp_start(w, 2);
+            resp_arg(w, "AUTH");
+            resp_arg(w, r.auth_pw_buf[..r.auth_pw_len]);
+        }
+        var out: u8[>..] = [];
+        let rep = raw_cmd_direct(r, w[..], out);
+        if rep.kind != RESP_SIMPLE || out[rep.off .. rep.off + rep.len] != "OK" {
+            redis_close(r);
+            return false;
+        }
+    }
+    if r.selected_db >= 0 {
+        var w: u8[>..] = [];
+        resp_start(w, 2);
+        resp_arg(w, "SELECT");
+        resp_arg_int(w, r.selected_db);
+        var out: u8[>..] = [];
+        let rep = raw_cmd_direct(r, w[..], out);
+        if rep.kind != RESP_SIMPLE || out[rep.off .. rep.off + rep.len] != "OK" {
+            redis_close(r);
+            return false;
+        }
+    }
+    return true;
+}
+
+// Fast-path liveness check (`poll(0)` + `MSG_PEEK`); reconnects once if socket was dropped.
+fn redis_ensure_connected(r: Redis&) -> bool {
+    if r.fd >= 0 && (r.rx_pos < r.rx_len || hsock_is_alive(r.fd) == 1) { return true; }
+    return redis_reconnect(r);
+}
+
+// Send a pre-encoded RESP2 command buffer and read one reply into `out`.
+// Reconnects once ONLY before sending if the idle socket was already dropped.
+fn raw_cmd(r: Redis&, wire: const u8[:], out: u8[>..]&) -> RespReply {
+    if !redis_ensure_connected(r) {
+        return RespReply { kind: RESP_ERR_IO, int_val: 0, off: 0, len: 0 };
+    }
+    return raw_cmd_direct(r, wire, out);
 }
 
 // --- ergonomic high-level commands ---
@@ -308,7 +415,13 @@ fn auth(r: Redis&, password: const u8[:]) -> bool {
     resp_arg(w, password);
     var out: u8[>..] = [];
     let rep = raw_cmd(r, w[..], out);
-    return rep.kind == RESP_SIMPLE && out[rep.off .. rep.off + rep.len] == "OK";
+    let ok = rep.kind == RESP_SIMPLE && out[rep.off .. rep.off + rep.len] == "OK";
+    if ok {
+        r.has_auth = true;
+        r.auth_user_len = 0;
+        r.auth_pw_len = rd_copy_cfg(r.auth_pw_buf[..], password);
+    }
+    return ok;
 }
 
 fn auth_user(r: Redis&, username: const u8[:], password: const u8[:]) -> bool {
@@ -319,7 +432,13 @@ fn auth_user(r: Redis&, username: const u8[:], password: const u8[:]) -> bool {
     resp_arg(w, password);
     var out: u8[>..] = [];
     let rep = raw_cmd(r, w[..], out);
-    return rep.kind == RESP_SIMPLE && out[rep.off .. rep.off + rep.len] == "OK";
+    let ok = rep.kind == RESP_SIMPLE && out[rep.off .. rep.off + rep.len] == "OK";
+    if ok {
+        r.has_auth = true;
+        r.auth_user_len = rd_copy_cfg(r.auth_user_buf[..], username);
+        r.auth_pw_len = rd_copy_cfg(r.auth_pw_buf[..], password);
+    }
+    return ok;
 }
 
 fn select_db(r: Redis&, db: i64) -> bool {
@@ -329,7 +448,9 @@ fn select_db(r: Redis&, db: i64) -> bool {
     resp_arg_int(w, db);
     var out: u8[>..] = [];
     let rep = raw_cmd(r, w[..], out);
-    return rep.kind == RESP_SIMPLE && out[rep.off .. rep.off + rep.len] == "OK";
+    let ok = rep.kind == RESP_SIMPLE && out[rep.off .. rep.off + rep.len] == "OK";
+    if ok { r.selected_db = db; }
+    return ok;
 }
 
 // `GET key` -> `(value_slice_in_out, found)`. Nil or error returns `("", false)`.
