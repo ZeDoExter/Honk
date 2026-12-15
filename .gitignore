@@ -48,3 +48,17 @@ examples/quickstart/app_asan
 examples/auth_ssr/app
 examples/auth_ssr/app_asan
 auth.db*
+a.out
+*.db
+test/bench_micro
+test/bench_micro_asan
+test/test_otlp
+test/test_otlp_asan
+test/test_metrics_multi
+test/test_metrics_multi_asan
+test/test_jwks
+test/test_jwks_asan
+test/test_nats
+test/test_nats_asan
+test/app_grpc
+test/app_grpc_asan
