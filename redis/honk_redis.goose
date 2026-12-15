@@ -475,7 +475,7 @@ fn resp_skip(r: Redis&, timeout_ms: i32) -> bool {
     return true;
 }
 
-fn raw_cmd_direct(r: Redis&, wire: const u8[:], out: u8[>..]&) -> RespReply {
+fn raw_cmd_direct_to(r: Redis&, wire: const u8[:], out: u8[>..]&, read_timeout_ms: i32) -> RespReply {
     if r.fd < 0 {
         return RespReply { kind: RESP_ERR_IO, int_val: 0, off: 0, len: 0 };
     }
@@ -488,11 +488,15 @@ fn raw_cmd_direct(r: Redis&, wire: const u8[:], out: u8[>..]&) -> RespReply {
         redis_close(r);
         return RespReply { kind: RESP_ERR_IO, int_val: 0, off: 0, len: 0 };
     }
-    let rep = resp_read_one(r, out, r.timeout_ms);
+    let rep = resp_read_one(r, out, read_timeout_ms);
     if rep.kind == RESP_ERR_IO {
         redis_close(r);
     }
     return rep;
+}
+
+fn raw_cmd_direct(r: Redis&, wire: const u8[:], out: u8[>..]&) -> RespReply {
+    return raw_cmd_direct_to(r, wire, out, r.timeout_ms);
 }
 
 // Reconnect using stored host/port/TLS config and replay AUTH + SELECT if previously set.
@@ -852,4 +856,226 @@ fn next_message(r: Redis&, ch_out: u8[>..]&, msg_out: u8[>..]&, timeout_ms: i32 
         return "", "", 0;
     }
     return ch_out[ch_r.off .. ch_r.off + ch_r.len], msg_out[msg_r.off .. msg_r.off + msg_r.len], 1;
+}
+
+// --- Redis Streams (`XADD` / `XLEN` / `XGROUP CREATE` / `XREADGROUP` / `XACK`) ---
+
+// Append an entry (`field`, `val`) to `stream`, optionally capped with `MAXLEN ~ maxlen`.
+// Appends the generated entry ID to `id_out` and returns `(id_slice, ok)`.
+fn xadd(r: Redis&, stream: const u8[:], field: const u8[:], val: const u8[:],
+        id_out: u8[>..]&, maxlen: i64 = 0) -> const u8[:], bool {
+    var w: u8[>..] = [];
+    if maxlen > 0 {
+        resp_start(w, 8);
+        resp_arg(w, "XADD");
+        resp_arg(w, stream);
+        resp_arg(w, "MAXLEN");
+        resp_arg(w, "~");
+        resp_arg_int(w, maxlen);
+        resp_arg(w, "*");
+        resp_arg(w, field);
+        resp_arg(w, val);
+    } else {
+        resp_start(w, 5);
+        resp_arg(w, "XADD");
+        resp_arg(w, stream);
+        resp_arg(w, "*");
+        resp_arg(w, field);
+        resp_arg(w, val);
+    }
+    let rep = raw_cmd(r, w[..], id_out);
+    if rep.kind == RESP_BULK || rep.kind == RESP_SIMPLE {
+        return id_out[rep.off .. rep.off + rep.len], true;
+    }
+    return "", false;
+}
+
+fn xlen(r: Redis&, stream: const u8[:]) -> i64, bool {
+    var w: u8[>..] = [];
+    resp_start(w, 2);
+    resp_arg(w, "XLEN");
+    resp_arg(w, stream);
+    var out: u8[>..] = [];
+    let rep = raw_cmd(r, w[..], out);
+    if rep.kind == RESP_INT { return rep.int_val, true; }
+    return 0, false;
+}
+
+// Create a consumer group on `stream`. Treats `BUSYGROUP` (already exists) as success.
+fn xgroup_create(r: Redis&, stream: const u8[:], group: const u8[:],
+                 start_id: const u8[:] = "$", mkstream: bool = true) -> bool {
+    var w: u8[>..] = [];
+    if mkstream {
+        resp_start(w, 6);
+        resp_arg(w, "XGROUP");
+        resp_arg(w, "CREATE");
+        resp_arg(w, stream);
+        resp_arg(w, group);
+        resp_arg(w, start_id);
+        resp_arg(w, "MKSTREAM");
+    } else {
+        resp_start(w, 5);
+        resp_arg(w, "XGROUP");
+        resp_arg(w, "CREATE");
+        resp_arg(w, stream);
+        resp_arg(w, group);
+        resp_arg(w, start_id);
+    }
+    var out: u8[>..] = [];
+    let rep = raw_cmd(r, w[..], out);
+    if rep.kind == RESP_SIMPLE && out[rep.off .. rep.off + rep.len] == "OK" {
+        return true;
+    }
+    if rep.kind == RESP_ERROR {
+        let msg = out[rep.off .. rep.off + rep.len];
+        if msg.len >= 9 && msg[..9] == "BUSYGROUP" { return true; }
+    }
+    return false;
+}
+
+fn rd_skip_n(r: Redis&, count: i64, timeout_ms: i32) -> bool {
+    var i: i64 = 0;
+    while i < count {
+        if !resp_skip(r, timeout_ms) { return false; }
+        i++;
+    }
+    return true;
+}
+
+// Read one entry from `stream` via consumer group `group` / `consumer`.
+// Returns `(id, field, val, status)` where `1` = received, `0` = empty/timeout, `-1` = error.
+fn xreadgroup(r: Redis&, group: const u8[:], consumer: const u8[:], stream: const u8[:],
+              id_out: u8[>..]&, field_out: u8[>..]&, val_out: u8[>..]&,
+              block_ms: i64 = 0, read_id: const u8[:] = ">") -> const u8[:], const u8[:], const u8[:], i64 {
+    var w: u8[>..] = [];
+    if block_ms > 0 {
+        resp_start(w, 11);
+        resp_arg(w, "XREADGROUP");
+        resp_arg(w, "GROUP");
+        resp_arg(w, group);
+        resp_arg(w, consumer);
+        resp_arg(w, "COUNT");
+        resp_arg(w, "1");
+        resp_arg(w, "BLOCK");
+        resp_arg_int(w, block_ms);
+        resp_arg(w, "STREAMS");
+        resp_arg(w, stream);
+        resp_arg(w, read_id);
+    } else {
+        resp_start(w, 9);
+        resp_arg(w, "XREADGROUP");
+        resp_arg(w, "GROUP");
+        resp_arg(w, group);
+        resp_arg(w, consumer);
+        resp_arg(w, "COUNT");
+        resp_arg(w, "1");
+        resp_arg(w, "STREAMS");
+        resp_arg(w, stream);
+        resp_arg(w, read_id);
+    }
+    if !redis_ensure_connected(r) { return "", "", "", -1; }
+    var read_to: i32 = r.timeout_ms;
+    if block_ms > 0 && read_to > 0 {
+        let want_to = block_ms + 1000;
+        if want_to > (read_to as! i64) {
+            read_to = if want_to > 2147483647 { 2147483647 } else { want_to as! i32 };
+        }
+    }
+    var scratch: u8[>..] = [];
+    let streams_arr = raw_cmd_direct_to(r, w[..], scratch, read_to);
+    if streams_arr.kind == RESP_NIL { return "", "", "", 0; }
+    if streams_arr.kind == RESP_TIMEOUT { return "", "", "", 0; }
+    if streams_arr.kind != RESP_ARRAY { return "", "", "", -1; }
+    if streams_arr.int_val == 0 { return "", "", "", 0; }
+
+    // First stream tuple: [stream_name, entries_array]
+    let s_arr = resp_read_one(r, scratch, r.timeout_ms);
+    if s_arr.kind != RESP_ARRAY || s_arr.int_val < 2 { return "", "", "", -1; }
+    if !resp_skip(r, r.timeout_ms) { return "", "", "", -1; } // stream name
+    let entries_arr = resp_read_one(r, scratch, r.timeout_ms);
+    if entries_arr.kind == RESP_NIL || (entries_arr.kind == RESP_ARRAY && entries_arr.int_val == 0) {
+        if !rd_skip_n(r, s_arr.int_val - 2, r.timeout_ms) { return "", "", "", -1; }
+        if !rd_skip_n(r, streams_arr.int_val - 1, r.timeout_ms) { return "", "", "", -1; }
+        return "", "", "", 0;
+    }
+    if entries_arr.kind != RESP_ARRAY { return "", "", "", -1; }
+
+    // First entry tuple: [entry_id, [field, val, ...]]
+    let e_arr = resp_read_one(r, scratch, r.timeout_ms);
+    if e_arr.kind != RESP_ARRAY || e_arr.int_val < 2 { return "", "", "", -1; }
+    let id_r = resp_read_one(r, id_out, r.timeout_ms);
+    if id_r.kind != RESP_BULK { return "", "", "", -1; }
+    let f_arr = resp_read_one(r, scratch, r.timeout_ms);
+    if f_arr.kind == RESP_NIL || (f_arr.kind == RESP_ARRAY && f_arr.int_val < 2) {
+        let f_rem = if f_arr.kind == RESP_ARRAY { f_arr.int_val } else { 0 };
+        if !rd_skip_n(r, f_rem, r.timeout_ms) { return "", "", "", -1; }
+        if !rd_skip_n(r, e_arr.int_val - 2, r.timeout_ms) { return "", "", "", -1; }
+        if !rd_skip_n(r, entries_arr.int_val - 1, r.timeout_ms) { return "", "", "", -1; }
+        if !rd_skip_n(r, s_arr.int_val - 2, r.timeout_ms) { return "", "", "", -1; }
+        if !rd_skip_n(r, streams_arr.int_val - 1, r.timeout_ms) { return "", "", "", -1; }
+        return "", "", "", 0;
+    }
+    if f_arr.kind != RESP_ARRAY { return "", "", "", -1; }
+    let fld_r = resp_read_one(r, field_out, r.timeout_ms);
+    if fld_r.kind != RESP_BULK { return "", "", "", -1; }
+    let val_r = resp_read_one(r, val_out, r.timeout_ms);
+    if val_r.kind != RESP_BULK { return "", "", "", -1; }
+
+    // Drain any trailing fields/entries/streams to keep the RESP2 stream aligned.
+    if !rd_skip_n(r, f_arr.int_val - 2, r.timeout_ms) { return "", "", "", -1; }
+    if !rd_skip_n(r, e_arr.int_val - 2, r.timeout_ms) { return "", "", "", -1; }
+    if !rd_skip_n(r, entries_arr.int_val - 1, r.timeout_ms) { return "", "", "", -1; }
+    if !rd_skip_n(r, s_arr.int_val - 2, r.timeout_ms) { return "", "", "", -1; }
+    if !rd_skip_n(r, streams_arr.int_val - 1, r.timeout_ms) { return "", "", "", -1; }
+
+    return id_out[id_r.off .. id_r.off + id_r.len],
+           field_out[fld_r.off .. fld_r.off + fld_r.len],
+           val_out[val_r.off .. val_r.off + val_r.len],
+           1;
+}
+
+fn xack(r: Redis&, stream: const u8[:], group: const u8[:], entry_id: const u8[:]) -> i64, bool {
+    var w: u8[>..] = [];
+    resp_start(w, 4);
+    resp_arg(w, "XACK");
+    resp_arg(w, stream);
+    resp_arg(w, group);
+    resp_arg(w, entry_id);
+    var out: u8[>..] = [];
+    let rep = raw_cmd(r, w[..], out);
+    if rep.kind == RESP_INT { return rep.int_val, true; }
+    return 0, false;
+}
+
+// --- Safe Distributed Locks (SET NX PX + atomic Lua compare-and-delete) ---
+
+// Acquire a distributed lock with unique owner `token` and millisecond TTL (`PX ttl_ms`).
+fn lock_acquire(r: Redis&, key: const u8[:], token: const u8[:], ttl_ms: i64) -> bool {
+    if ttl_ms <= 0 || key.len == 0 || token.len == 0 { return false; }
+    var w: u8[>..] = [];
+    resp_start(w, 6);
+    resp_arg(w, "SET");
+    resp_arg(w, key);
+    resp_arg(w, token);
+    resp_arg(w, "NX");
+    resp_arg(w, "PX");
+    resp_arg_int(w, ttl_ms);
+    var out: u8[>..] = [];
+    let rep = raw_cmd(r, w[..], out);
+    return rep.kind == RESP_SIMPLE && out[rep.off .. rep.off + rep.len] == "OK";
+}
+
+// Atomically release the lock only if its stored value still equals `token`.
+fn lock_release(r: Redis&, key: const u8[:], token: const u8[:]) -> bool {
+    if key.len == 0 || token.len == 0 { return false; }
+    var w: u8[>..] = [];
+    resp_start(w, 5);
+    resp_arg(w, "EVAL");
+    resp_arg(w, "if redis.call('get',KEYS[1])==ARGV[1] then return redis.call('del',KEYS[1]) else return 0 end");
+    resp_arg(w, "1");
+    resp_arg(w, key);
+    resp_arg(w, token);
+    var out: u8[>..] = [];
+    let rep = raw_cmd(r, w[..], out);
+    return rep.kind == RESP_INT && rep.int_val == 1;
 }

@@ -456,11 +456,14 @@ typedef struct {
     int is_head;
     int cancelled;
     int headers_parsed;
+    int has_trailers;
+    int trailers_sent;
     int64_t content_length;
     int64_t body_sent;
     int32_t peer_window;
     h2_buf_t h1_hdr_buf;
     h2_buf_t deferred_body;
+    h2_buf_t trailer_block;
     int deferred_fin;
 } h2_resp_t;
 
@@ -606,6 +609,7 @@ static h2_stream_t *h2_stream_open(honk_h2_conn_t *h2, uint32_t sid) {
 static void h2_resp_reset(h2_resp_t *r) {
     h2_buf_free(&r->h1_hdr_buf);
     h2_buf_free(&r->deferred_body);
+    h2_buf_free(&r->trailer_block);
     memset(r, 0, sizeof(*r));
 }
 
@@ -636,6 +640,8 @@ static int h2_flush_deferred_data(honk_h2_conn_t *h2) {
         h2_resp_t *r = &h2->resps[idx];
         if (r->cancelled) {
             h2_buf_free(&r->deferred_body);
+            h2_buf_free(&r->trailer_block);
+            r->trailers_sent = 1;
             continue;
         }
         while (r->deferred_body.off < r->deferred_body.len) {
@@ -646,7 +652,8 @@ static int h2_flush_deferred_data(honk_h2_conn_t *h2) {
             if (chunk > (size_t)h2->peer_conn_window) chunk = (size_t)h2->peer_conn_window;
             if (chunk > (size_t)r->peer_window) chunk = (size_t)r->peer_window;
             int is_last = (r->deferred_body.off + chunk == r->deferred_body.len) && r->deferred_fin;
-            if (h2_emit_frame(h2, H2_FT_DATA, is_last ? H2_FL_END_STREAM : 0,
+            uint8_t dflags = (is_last && !r->has_trailers) ? H2_FL_END_STREAM : 0;
+            if (h2_emit_frame(h2, H2_FT_DATA, dflags,
                               r->stream_id, r->deferred_body.data + r->deferred_body.off, chunk) < 0) {
                 return -1;
             }
@@ -656,13 +663,23 @@ static int h2_flush_deferred_data(honk_h2_conn_t *h2) {
         }
         if (r->deferred_body.off >= r->deferred_body.len) {
             h2_buf_free(&r->deferred_body);
+            if (r->deferred_fin && r->has_trailers && !r->trailers_sent) {
+                if (h2_emit_frame(h2, H2_FT_HEADERS,
+                                  (uint8_t)(H2_FL_END_HEADERS | H2_FL_END_STREAM),
+                                  r->stream_id, r->trailer_block.data, r->trailer_block.len) < 0) {
+                    return -1;
+                }
+                r->trailers_sent = 1;
+                h2_buf_free(&r->trailer_block);
+            }
         }
     }
-    /* Pop completed head slots whose headers + body + deferred data are fully emitted. */
+    /* Pop completed head slots whose headers + body + deferred data + trailers are fully emitted. */
     while (h2->resp_count > 0) {
         h2_resp_t *r = &h2->resps[h2->resp_head];
         int done = r->headers_parsed && r->deferred_fin &&
-                   (r->deferred_body.off >= r->deferred_body.len);
+                   (r->deferred_body.off >= r->deferred_body.len) &&
+                   (!r->has_trailers || r->trailers_sent);
         if (!done) break;
         h2_resp_pop_head(h2);
     }
@@ -1107,6 +1124,35 @@ static int ascii_ci_eq(const uint8_t *a, size_t alen, const char *lit) {
     return 1;
 }
 
+static int ascii_ci_prefix(const uint8_t *a, size_t alen, const char *lit) {
+    size_t blen = strlen(lit);
+    if (alen < blen) return 0;
+    for (size_t i = 0; i < blen; i++) {
+        uint8_t ca = a[i];
+        if (ca >= 'A' && ca <= 'Z') ca = (uint8_t)(ca + 32);
+        if (ca != (uint8_t)lit[i]) return 0;
+    }
+    return 1;
+}
+
+static int h2_encode_header_kv(h2_buf_t *hb, const uint8_t *nm, size_t nl,
+                               const uint8_t *val, size_t vl) {
+    uint8_t lnm[256];
+    if (nl == 0 || nl >= sizeof(lnm)) return 0;
+    for (size_t k = 0; k < nl; k++) {
+        uint8_t c = nm[k];
+        lnm[k] = (c >= 'A' && c <= 'Z') ? (uint8_t)(c + 32) : c;
+    }
+    int sidx = hpack_static_name_idx(lnm, nl);
+    if (sidx > 0) {
+        if (hpack_enc_int(hb, 0x00, 4, (uint64_t)sidx) < 0) return -1;
+    } else {
+        if (h2_buf_push(hb, 0x00) < 0) return -1;
+        if (hpack_enc_str(hb, lnm, nl) < 0) return -1;
+    }
+    return hpack_enc_str(hb, val, vl);
+}
+
 static int h2_encode_status(h2_buf_t *hb, const uint8_t *st, size_t st_len) {
     if (st_len == 3) {
         if (memcmp(st, "200", 3) == 0) return h2_buf_push(hb, 0x88);
@@ -1136,7 +1182,8 @@ static int h2_emit_body_chunk(honk_h2_conn_t *h2, h2_resp_t *r,
             if (chunk > (size_t)h2->peer_conn_window) chunk = (size_t)h2->peer_conn_window;
             if (chunk > (size_t)r->peer_window) chunk = (size_t)r->peer_window;
             int fin = is_final && (off + chunk == blen);
-            if (h2_emit_frame(h2, H2_FT_DATA, fin ? H2_FL_END_STREAM : 0,
+            uint8_t dflags = (fin && !r->has_trailers) ? H2_FL_END_STREAM : 0;
+            if (h2_emit_frame(h2, H2_FT_DATA, dflags,
                               r->stream_id, body + off, chunk) < 0) {
                 return -1;
             }
@@ -1147,7 +1194,7 @@ static int h2_emit_body_chunk(honk_h2_conn_t *h2, h2_resp_t *r,
     }
     if (off < blen) {
         if (h2_buf_append(&r->deferred_body, body + off, blen - off) < 0) return -1;
-    } else if (is_final && blen == 0 && r->deferred_body.len == 0) {
+    } else if (is_final && blen == 0 && r->deferred_body.len == 0 && !r->has_trailers) {
         if (h2_emit_frame(h2, H2_FT_DATA, H2_FL_END_STREAM, r->stream_id, NULL, 0) < 0) return -1;
     }
     if (is_final) r->deferred_fin = 1;
@@ -1196,6 +1243,27 @@ static int h2_emit_h1_response_headers(honk_h2_conn_t *h2, h2_resp_t *r,
             ascii_ci_eq(nm, nl, "proxy-connection")) {
             continue;
         }
+        /* Strip X-Honk-Trailer-* and encode into trailing HEADERS block (RFC 9113 §8.1). */
+        if (nl > 15 && ascii_ci_prefix(nm, nl, "x-honk-trailer-")) {
+            const uint8_t *tnm = nm + 15;
+            size_t tnl = nl - 15;
+            if (tnm[0] != ':' &&
+                !ascii_ci_eq(tnm, tnl, "connection") &&
+                !ascii_ci_eq(tnm, tnl, "keep-alive") &&
+                !ascii_ci_eq(tnm, tnl, "transfer-encoding") &&
+                !ascii_ci_eq(tnm, tnl, "upgrade") &&
+                !ascii_ci_eq(tnm, tnl, "proxy-connection") &&
+                !ascii_ci_eq(tnm, tnl, "content-length") &&
+                !ascii_ci_eq(tnm, tnl, "host") &&
+                !ascii_ci_eq(tnm, tnl, "te")) {
+                if (h2_encode_header_kv(&r->trailer_block, tnm, tnl, val, vl) < 0) {
+                    h2_buf_free(&hb);
+                    return -1;
+                }
+                r->has_trailers = 1;
+            }
+            continue;
+        }
         if (ascii_ci_eq(nm, nl, "content-length")) {
             int64_t parsed = 0;
             for (size_t k = 0; k < vl; k++) {
@@ -1204,34 +1272,42 @@ static int h2_emit_h1_response_headers(honk_h2_conn_t *h2, h2_resp_t *r,
             cl = parsed;
         }
 
-        uint8_t lnm[256];
-        if (nl >= sizeof(lnm)) continue;
-        for (size_t k = 0; k < nl; k++) {
-            uint8_t c = nm[k];
-            lnm[k] = (c >= 'A' && c <= 'Z') ? (uint8_t)(c + 32) : c;
+        if (h2_encode_header_kv(&hb, nm, nl, val, vl) < 0) {
+            h2_buf_free(&hb);
+            return -1;
         }
-        int sidx = hpack_static_name_idx(lnm, nl);
-        if (sidx > 0) {
-            if (hpack_enc_int(&hb, 0x00, 4, (uint64_t)sidx) < 0) { h2_buf_free(&hb); return -1; }
-        } else {
-            if (h2_buf_push(&hb, 0x00) < 0) { h2_buf_free(&hb); return -1; }
-            if (hpack_enc_str(&hb, lnm, nl) < 0) { h2_buf_free(&hb); return -1; }
-        }
-        if (hpack_enc_str(&hb, val, vl) < 0) { h2_buf_free(&hb); return -1; }
     }
 
     int no_body = r->is_head || (status_code >= 100 && status_code < 200) ||
                   status_code == 204 || status_code == 304 || cl == 0;
+    int send_trailers = r->has_trailers && !r->is_head &&
+                        !(status_code >= 100 && status_code < 200) &&
+                        status_code != 204 && status_code != 304;
+    if (!send_trailers && r->has_trailers) {
+        h2_buf_free(&r->trailer_block);
+        r->has_trailers = 0;
+    }
     r->headers_parsed = 1;
     r->content_length = no_body ? 0 : cl;
     r->body_sent = 0;
 
     int rc = 0;
     if (!r->cancelled) {
-        uint8_t fl = (uint8_t)(H2_FL_END_HEADERS | (no_body ? H2_FL_END_STREAM : 0));
+        uint8_t fl = (uint8_t)(H2_FL_END_HEADERS | ((no_body && !r->has_trailers) ? H2_FL_END_STREAM : 0));
         rc = h2_emit_frame(h2, H2_FT_HEADERS, fl, r->stream_id, hb.data, hb.len);
     }
-    if (no_body) r->deferred_fin = 1;
+    if (no_body) {
+        r->deferred_fin = 1;
+        if (r->has_trailers && !r->trailers_sent) {
+            if (!r->cancelled && rc == 0) {
+                rc = h2_emit_frame(h2, H2_FT_HEADERS,
+                                   (uint8_t)(H2_FL_END_HEADERS | H2_FL_END_STREAM),
+                                   r->stream_id, r->trailer_block.data, r->trailer_block.len);
+            }
+            r->trailers_sent = 1;
+            h2_buf_free(&r->trailer_block);
+        }
+    }
     h2_buf_free(&hb);
     return rc;
 }

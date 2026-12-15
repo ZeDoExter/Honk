@@ -64,8 +64,9 @@ How it gets there:
 | [`examples/quickstart/`](examples/quickstart/) | Commented single-file API (`:params`, bearer auth, validated JSON POST) |
 | [`examples/fullstack_todo/`](examples/fullstack_todo/) | ~45-line single-file Todo app (`sendfile` UI + SQLite API) |
 | [`examples/auth_ssr/`](examples/auth_ssr/) | Production SSR + Auth starter (`honk_html` + Argon2id + signed cookies + CSRF + SQLite + `/metrics` + `Dockerfile`) |
+| [`examples/microservices/`](examples/microservices/) | Gateway + users service reference stack (JWKS, pool, fan-out, circuit breaker, mTLS/h2c/gRPC, probes, metrics, Dockerfile, K8s manifest) |
 | [`examples/chat/`](examples/chat/) | Multi-room WebSocket chat dogfood app (rooms + JWT + SQLite + rate limits) |
-| [`docs/DECISIONS.md`](docs/DECISIONS.md) | Architecture decision record (D-001–D-030) |
+| [`docs/DECISIONS.md`](docs/DECISIONS.md) | Architecture decision record (D-001–D-035) |
 
 ## Build, test, deploy
 
@@ -162,15 +163,18 @@ no pre-serialized literals, no strawman configs.
   - `honk_ws`: non-blocking RFC 6455 WebSockets (`app.ws` per-message callback, `send_json`, auto `Ping`/`Pong`, UTF-8 checks) + zero-dep cross-worker room pub/sub (`ws.join`/`leave`/`broadcast`/`broadcast_others`, `honk::ws_broadcast`)
   - `honk_openapi`: OpenAPI `3.1.0` generator + self-hostable Scalar Docs UI (`app.openapi`, `app.docs`)
   - `honk_html`: XSS-safe streaming HTML builder (`app.html() { h => … }`, `h.tag`/`void`/`attr_url`/`flag`/`text`/`comment`, `honk::render_html`)
-  - `honk_metrics`: Prometheus text `0.0.4` (`/metrics` status counters + 13-bucket latency histogram + active connections) and strict W3C `traceparent` propagation (`app.trace_id`, `app.propagate_trace`)
+  - `honk_metrics`: Prometheus text `0.0.4` (`/metrics` status counters + 13-bucket latency histogram + active connections, **aggregated across workers via shared memory** with a `honk_workers` gauge), `app.healthz()` / `app.readyz()` K8s probes (503 while draining or on a failed dependency), OTLP span JSON (`otel_otlp_span_json`, `app.span_log`), and strict W3C `traceparent` propagation (`app.trace_id`, `app.propagate_trace`)
   - `honk_test`: zero-socket in-memory unit test harness (`honk::tester()`)
 - **Opt-in sibling packages (0 bytes / 0 extra links unless imported)**:
   - `sqlite/` (`-lsqlite3`): per-worker WAL `db_connect`, `BOOLEAN`-aware `sql_json` / `sql_json_one` / `sql_json_text`, `order_dir`, `like_escape`, `insert_text`/`run_int` + low-level `Stmt`
   - `gzip/` (`-lz`): explicit per-route dynamic gzip (`app.json_gz`, `text_gz`, `html_gz`, `Accept-Encoding` + `q=0` + `Vary`)
   - `redis/` (0 compile-time libs): RESP2 client over TCP, `rediss://` TLS 1.2/1.3, or Unix (`redis_connect_url`, `redis_ensure_connected`, `GET`/`SET`/`EX`/`NX`, `INCR`, hashes, lists, `PUBLISH`/`SUBSCRIBE`/`next_message`, `raw_cmd`)
   - `postgres/` (0 compile-time libs): PostgreSQL Wire v3.0 over TCP, `SSLRequest` TLS 1.2/1.3 (Neon / Supabase / RDS), or Unix with `SCRAM-SHA-256` auth, `pg_connect_url`, scoped `pg_tx`, `pg_ping` / `pg_ensure_connected`, parameterized `$1..$32` queries, and OID-aware `app.pg_json` streaming
-  - `http/` (0 compile-time libs): outbound HTTP/1.1 & HTTPS (TLS 1.2/1.3 via runtime `libssl.so.3`, strict CA + hostname/IP SAN) client over TCP & Unix sockets (`http_get`/`post_json`/`put`/`patch`/`delete`/`head`/`http_unix`, chunked decoding, cross-origin auth-stripping redirects)
-  - `tls/` (runtime `libssl.so.3`, zero compile-time `-lssl` / `-lnghttp2`): Native TLS 1.2/1.3 with **RFC 9113 HTTP/2 (`h2` ALPN + HPACK multiplexing)**, `http/1.1` + WSS fallback (`listen_tls`, `listen_tls_workers`, `listen_tls_at`, `static_dir`, multi-worker fork-safe)
+  - `http/` (0 compile-time libs): outbound HTTP/1.1 & HTTPS (TLS 1.2/1.3 via runtime `libssl.so.3`, strict CA + hostname/IP SAN) client over TCP & Unix sockets (`http_get`/`post_json`/`put`/`patch`/`delete`/`head`/`http_unix`, chunked decoding, cross-origin auth-stripping redirects) + **keep-alive `HttpPool` (32 slots/worker), `poll()`-multiplexed `HttpBatch` fan-out (16), `RetryCfg` retries with `Retry-After`, `CircuitBreaker`, outbound mTLS (`http_mtls_req`) and `http_trace_hdr`**
+  - `tls/` (runtime `libssl.so.3`, zero compile-time `-lssl` / `-lnghttp2`): Native TLS 1.2/1.3 with **RFC 9113 HTTP/2 (`h2` ALPN + HPACK multiplexing + trailing HEADERS)**, **server mTLS (`listen_mtls*`, `peer_verified`/`peer_cn`/`peer_subject`)**, **cleartext `h2c` with HTTP/1.1 fallback (`listen_h2c*`)**, `http/1.1` + WSS fallback (`listen_tls`, `listen_tls_workers`, `listen_tls_at`, `static_dir`, multi-worker fork-safe)
+  - `jwks/` (runtime `libcrypto.so.3`, 0 compile-time libs): asymmetric JWT verification (**RS256 / ES256 / EdDSA**) against a cached JWKS (`jwks_load_json`, `jwks_verify`) or a static PEM key, rejecting `alg: none` / `HS256` confusion, with `iss`/`aud`/`exp`/`nbf` checks and scoped `jwt_jwks` / `jwt_pem` guards
+  - `grpc/` (0 compile-time libs): unary gRPC over h2/h2c (`grpc`, `grpc_ok`, `grpc_err`, `grpc-status`/`grpc-message` trailers) + protobuf varint/bytes helpers
+  - `nats/` (0 compile-time libs): NATS client over TCP/TLS (`PUB`/`HPUB` headers, `SUB` queue groups, `MSG`/`HMSG`, auto `PING`/`PONG`, `nats_request` request-reply, `nats_js_pub` JetStream acks)
 - **Networking & operations**: dual-stack IPv6 (`::`) + IPv4 + Unix domain sockets (`honk::listen_at` / `listen_at_workers` / `$HONK_BIND`), trusted-proxy right-to-left XFF walk (`real_ip_trusted` + unified 128-bit IPv4/IPv6 `parse_cidrs`), strict `400`/`404`/`405`/`429`/`413`/`431`/`501` caps, idle + slowloris timeouts, `SIGINT`/`SIGTERM` graceful outbound drain, zero-code `$HONK_WORKERS` / `honk::listen_workers` `SO_REUSEPORT` multi-core scaling on Linux `epoll`.
 
 **Not yet**: HTTP/3 (terminate at Caddy/nginx when needed). See

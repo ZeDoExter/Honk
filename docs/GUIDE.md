@@ -636,3 +636,73 @@ fn main() {
     };
 }
 ```
+
+## Microservices: gateway, fan-out, mTLS, JWKS, gRPC & NATS
+
+A complete runnable stack lives in [`examples/microservices/`](../examples/microservices/):
+`gateway.goose` (JWKS guard + keep-alive pool + concurrent fan-out + circuit breaker +
+`/metrics` `/healthz` `/readyz` + `traceparent`) and `users_svc.goose`
+(h2c with HTTP/1.1 fallback + unary gRPC + probes), with a Dockerfile,
+Kubernetes manifest and `test/test_microservices.py`.
+
+```goose
+import honk from "../..";
+import honk_http from "../../http";
+import honk_jwks from "../../jwks";
+import honk.src.honk_metrics.honk_metrics;
+
+fn main() {
+    var store = honk_jwks::jwks_new(300);
+    var pool = honk_http::http_pool_new();
+    var cb = honk_http::cb_new(5, 5000);
+    var m = honk::metrics_new();
+
+    honk::listen(18080) { app =>
+        m.metrics_begin(app);
+        app.propagate_trace();
+        app.healthz();
+        app.readyz();                          // 503 while draining
+        app.get("/metrics") { app.metrics_endpoint(m); };
+
+        app.group("/api") {
+            honk_jwks::jwt_jwks(app, store, "https://auth.example", "honk-api", 5) { _c =>
+                app.get("/users/:id") {
+                    if !honk_http::cb_allow(cb) {
+                        app.json_error(503, "circuit open");
+                    } else {
+                        var b = honk_http::http_batch_new();
+                        honk_http::add(b, "GET", "http://users-svc/users/7", "", "");
+                        honk_http::add(b, "GET", "http://orders-svc/orders?user=7", "", "");
+                        var out: u8[>..] = [];
+                        if honk_http::run(b, out, 1000) {
+                            honk_http::cb_record_ok(cb);
+                            app.ok("ok");
+                        } else {
+                            honk_http::cb_record_fail(cb);
+                            app.json_error(502, "fan-out failed");
+                        }
+                    }
+                };
+            };
+        };
+        app.after() { m.metrics_record(app); };
+    };
+}
+```
+
+- **Keep-alive pool**: `pool_get(pool, url, out)` reuses one TCP/TLS connection
+  (32 slots per worker, stale sockets auto-redial). `http_pool_close(pool)` at shutdown.
+- **Concurrent fan-out**: `HttpBatch` multiplexes up to 16 HTTP/HTTPS requests over
+  one `poll()` loop, so 3 x 150 ms upstreams finish in ~150 ms instead of 450 ms.
+- **Retry / breaker**: `http_req_retry(..., RetryCfg{...})` honors `Retry-After` and
+  only retries idempotent methods by default; `CircuitBreaker` stops calls once
+  `fail_threshold` failures pile up (`HalfOpen` probe after `reset_timeout_ms`).
+- **JWT/JWKS**: RS256/ES256/EdDSA with `kid` rotation, `iss`/`aud`/`exp`/`nbf`
+  validation and `alg: none` / `HS256` confusion rejection.
+- **mTLS**: `honk_tls::listen_mtls(port, cert, key, client_ca)` then
+  `honk_tls::peer_cn(app)` / `peer_subject(app)` inside handlers. Outbound:
+  `honk_http::http_mtls_req(..., ca, client_cert, client_key)`.
+- **gRPC**: `honk_tls::listen_h2c_workers(port, 2)` or `listen_tls_workers`, then
+  `honk_grpc::grpc(app, "/svc.Method") { req => ... }` with `grpc_ok`/`grpc_err`.
+- **NATS**: `nats_connect_url("nats://127.0.0.1:4222", ...)`, `nats_sub` + `nats_next`,
+  `nats_request` for request-reply, `nats_js_pub` for JetStream acks.

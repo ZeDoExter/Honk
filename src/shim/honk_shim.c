@@ -40,6 +40,7 @@
 #include <limits.h>
 #include <stddef.h>
 #include <sys/epoll.h>
+#include <sys/mman.h>
 #include <sys/sendfile.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -158,6 +159,104 @@ static int32_t g_is_fork_parent = 0;
 static int32_t g_num_children = 0;
 static pid_t g_parent_pid = 0;
 static pid_t g_child_pids[HONK_MAX_WORKERS];
+
+/* Cross-worker shared-memory atomic metrics and K8s drain state (mmap MAP_SHARED
+ * allocated pre-fork, or lazily for single/threaded mode; unmapped on shutdown). */
+typedef struct {
+    _Atomic int64_t req_2xx;
+    _Atomic int64_t req_3xx;
+    _Atomic int64_t req_4xx;
+    _Atomic int64_t req_5xx;
+    _Atomic int64_t req_other;
+    _Atomic int64_t dur_count;
+    _Atomic int64_t dur_sum_ns;
+    _Atomic int64_t buckets[13];
+    _Atomic int64_t active_conns;
+    _Atomic int64_t accepted_total;
+    _Atomic int64_t rejected_conns;
+    _Atomic int64_t timed_out_conns;
+    _Atomic int64_t workers_count;
+    _Atomic int32_t draining;
+    _Atomic int32_t drain_ms;
+} honk_shm_t;
+
+static _Atomic(honk_shm_t *) g_shm_ptr = NULL;
+static size_t g_shm_size = 0;
+static pthread_mutex_t g_shm_mtx = PTHREAD_MUTEX_INITIALIZER;
+static atomic_int g_active_workers = 0;
+static atomic_int g_drain_ms_set = 0;
+static atomic_int g_drain_ms_val = HONK_DRAIN_MS;
+
+static honk_shm_t *honk_shm_ensure(void) {
+    honk_shm_t *shm = atomic_load_explicit(&g_shm_ptr, memory_order_acquire);
+    if (shm) return shm;
+    pthread_mutex_lock(&g_shm_mtx);
+    shm = atomic_load_explicit(&g_shm_ptr, memory_order_relaxed);
+    if (!shm) {
+        long psz = sysconf(_SC_PAGESIZE);
+        size_t sz = (psz > 0 && (size_t)psz >= sizeof(honk_shm_t)) ? (size_t)psz : 4096;
+        void *p = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        if (p != MAP_FAILED) {
+            shm = (honk_shm_t *)p;
+            int32_t dms = atomic_load_explicit(&g_drain_ms_set, memory_order_acquire)
+                ? (int32_t)atomic_load_explicit(&g_drain_ms_val, memory_order_acquire)
+                : -1;
+            atomic_init(&shm->drain_ms, dms);
+            g_shm_size = sz;
+            atomic_store_explicit(&g_shm_ptr, shm, memory_order_release);
+        }
+    }
+    pthread_mutex_unlock(&g_shm_mtx);
+    return shm;
+}
+
+static void honk_shm_unmap(void) {
+    pthread_mutex_lock(&g_shm_mtx);
+    honk_shm_t *shm = atomic_exchange_explicit(&g_shm_ptr, NULL, memory_order_acq_rel);
+    size_t sz = g_shm_size;
+    g_shm_size = 0;
+    pthread_mutex_unlock(&g_shm_mtx);
+    if (shm && sz > 0) {
+        munmap(shm, sz);
+    }
+}
+
+static int32_t resolve_drain_ms(void) {
+    honk_shm_t *shm = atomic_load_explicit(&g_shm_ptr, memory_order_acquire);
+    if (shm) {
+        int32_t s = atomic_load_explicit(&shm->drain_ms, memory_order_acquire);
+        if (s >= 0) return s;
+    }
+    if (atomic_load_explicit(&g_drain_ms_set, memory_order_acquire)) {
+        return (int32_t)atomic_load_explicit(&g_drain_ms_val, memory_order_acquire);
+    }
+    const char *env = getenv("HONK_DRAIN_MS");
+    if (env && env[0] != '\0') {
+        char *end = NULL;
+        long v = strtol(env, &end, 10);
+        if (end && *end == '\0' && v >= 0 && v <= 3600000) {
+            return (int32_t)v;
+        }
+    }
+    return HONK_DRAIN_MS;
+}
+
+void honk_set_drain_ms(int32_t ms) {
+    if (ms < 0) ms = 0;
+    atomic_store_explicit(&g_drain_ms_val, (int)ms, memory_order_release);
+    atomic_store_explicit(&g_drain_ms_set, 1, memory_order_release);
+    honk_shm_t *shm = atomic_load_explicit(&g_shm_ptr, memory_order_acquire);
+    if (shm) {
+        atomic_store_explicit(&shm->drain_ms, ms, memory_order_release);
+    }
+}
+
+int32_t honk_is_draining(void) {
+    if (honk_should_stop() != 0) return 1;
+    honk_shm_t *shm = atomic_load_explicit(&g_shm_ptr, memory_order_acquire);
+    if (shm && atomic_load_explicit(&shm->draining, memory_order_acquire) != 0) return 1;
+    return 0;
+}
 /* Explicit bind spec from honk_set_bind ("", $HONK_BIND fallback, or "::"). */
 static char g_bind_spec[256] = {0};
 /* Pre-fork Unix listener: bound once in the parent, accept4()ed by all. */
@@ -389,6 +488,8 @@ static void honk_sig_handler(int sig) {
     } else {
         g_sigterm_flag = 1;
     }
+    honk_shm_t *shm = atomic_load_explicit(&g_shm_ptr, memory_order_acquire);
+    if (shm) atomic_store_explicit(&shm->draining, 1, memory_order_relaxed);
 }
 
 static void install_signal_handlers(void) {
@@ -507,6 +608,8 @@ static void close_conn_fd(int fd) {
     c->ws_slot = -1;
     if (tls_ws_subs_len > 0) ws_sub_remove_fd(fd);
     tls_active_conns--;
+    honk_shm_t *shm = atomic_load_explicit(&g_shm_ptr, memory_order_acquire);
+    if (shm) atomic_fetch_add_explicit(&shm->active_conns, -1, memory_order_relaxed);
 }
 
 static void mod_conn_epoll(honk_conn_t *c, uint32_t events) {
@@ -643,6 +746,8 @@ static void sweep_timeouts(void) {
 
         if (timed_out) {
             tls_timed_out_conns++;
+            honk_shm_t *shm = atomic_load_explicit(&g_shm_ptr, memory_order_acquire);
+            if (shm) atomic_fetch_add_explicit(&shm->timed_out_conns, 1, memory_order_relaxed);
             close_conn_fd(fd);
         }
     }
@@ -778,6 +883,7 @@ static int make_tcp_listener(const char *spec, int port) {
 int32_t honk_worker_init(int32_t port) {
     install_signal_handlers();
     tls_should_stop = 0;
+    honk_shm_t *shm = honk_shm_ensure();
     if (!tls_conns) {
         /* calloc zeroes all slots lazily without faulting untouched pages */
         tls_conns = (honk_conn_t *)calloc(HONK_MAX_FD, sizeof(honk_conn_t));
@@ -835,10 +941,18 @@ int32_t honk_worker_init(int32_t port) {
     tls_timed_out_conns = 0;
     update_tls_clock_and_date();
     tls_last_sweep_ms = tls_now_ms;
+    atomic_fetch_add_explicit(&g_active_workers, 1, memory_order_acq_rel);
+    if (shm && !g_fork_initialized) {
+        atomic_fetch_add_explicit(&shm->workers_count, 1, memory_order_acq_rel);
+    }
     return 0;
 }
 
 void honk_worker_shutdown(void) {
+    honk_shm_t *shm_start = atomic_load_explicit(&g_shm_ptr, memory_order_acquire);
+    if (shm_start) {
+        atomic_store_explicit(&shm_start->draining, 1, memory_order_release);
+    }
     if (g_is_fork_parent && g_num_children > 0) {
         for (int32_t i = 0; i < g_num_children; i++) {
             if (g_child_pids[i] > 0) {
@@ -876,8 +990,9 @@ void honk_worker_shutdown(void) {
                 close_conn_fd(fd);
             }
         }
-        if (draining > 0 && tls_epfd >= 0 && g_sigint_count < 2) {
-            int64_t deadline_ms = monotonic_ms() + HONK_DRAIN_MS;
+        int32_t drain_ms = resolve_drain_ms();
+        if (draining > 0 && drain_ms > 0 && tls_epfd >= 0 && g_sigint_count < 2) {
+            int64_t deadline_ms = monotonic_ms() + (int64_t)drain_ms;
             while (tls_active_conns > 0 && g_sigint_count < 2) {
                 int64_t rem = deadline_ms - monotonic_ms();
                 if (rem <= 0) break;
@@ -938,6 +1053,16 @@ void honk_worker_shutdown(void) {
         tls_io_hooks->on_shutdown();
     }
     tls_io_hooks = NULL;
+    if (shm_start && !g_fork_initialized) {
+        atomic_fetch_add_explicit(&shm_start->workers_count, -1, memory_order_acq_rel);
+    }
+    int prev_workers = atomic_fetch_add_explicit(&g_active_workers, -1, memory_order_acq_rel);
+    if (prev_workers <= 1) {
+        if (prev_workers < 1) atomic_store_explicit(&g_active_workers, 0, memory_order_release);
+        if (!g_is_fork_parent) {
+            honk_shm_unmap();
+        }
+    }
 }
 
 int32_t honk_wait(int32_t *out_fds, uint8_t *out_date29, int32_t timeout_ms) {
@@ -974,6 +1099,8 @@ int32_t honk_wait(int32_t *out_fds, uint8_t *out_date29, int32_t timeout_ms) {
                 if (tls_active_conns >= HONK_MAX_CONNS || cfd >= HONK_MAX_FD) {
                     close(cfd);
                     tls_rejected_conns++;
+                    honk_shm_t *shm = atomic_load_explicit(&g_shm_ptr, memory_order_acquire);
+                    if (shm) atomic_fetch_add_explicit(&shm->rejected_conns, 1, memory_order_relaxed);
                     continue;
                 }
 
@@ -1029,6 +1156,13 @@ int32_t honk_wait(int32_t *out_fds, uint8_t *out_date29, int32_t timeout_ms) {
 
                 tls_active_conns++;
                 tls_accepted_total++;
+                {
+                    honk_shm_t *shm = atomic_load_explicit(&g_shm_ptr, memory_order_acquire);
+                    if (shm) {
+                        atomic_fetch_add_explicit(&shm->active_conns, 1, memory_order_relaxed);
+                        atomic_fetch_add_explicit(&shm->accepted_total, 1, memory_order_relaxed);
+                    }
+                }
                 if (cfd > tls_max_fd_seen) tls_max_fd_seen = cfd;
 
                 struct epoll_event cev;
@@ -1885,6 +2019,8 @@ void honk_close(int32_t fd) {
 
 void honk_request_stop(void) {
     tls_should_stop = 1;
+    honk_shm_t *shm = atomic_load_explicit(&g_shm_ptr, memory_order_acquire);
+    if (shm) atomic_store_explicit(&shm->draining, 1, memory_order_release);
     if (g_is_fork_parent && g_num_children > 0) {
         for (int32_t i = 0; i < g_num_children; i++) {
             if (g_child_pids[i] > 0) kill(g_child_pids[i], SIGTERM);
@@ -1942,6 +2078,10 @@ int32_t honk_fork_workers(int32_t n) {
     }
     g_fork_initialized = 1;
     tls_worker_id = 0;
+    {
+        honk_shm_t *shm = honk_shm_ensure();
+        if (shm) atomic_store_explicit(&shm->workers_count, (int64_t)n, memory_order_release);
+    }
     if (n == 1) {
         return 1;
     }
@@ -2067,6 +2207,9 @@ void honk_fork_join(void) {
     }
     g_num_children = 0;
     g_is_fork_parent = 0;
+    if (atomic_load_explicit(&g_active_workers, memory_order_acquire) <= 0) {
+        honk_shm_unmap();
+    }
     if (fail_code != 0) {
         fprintf(stderr, "honk: worker child exited with failure (%d)\n", fail_code);
         _exit(fail_code);
@@ -2148,6 +2291,10 @@ int32_t honk_test_register_fd(int32_t cfd, int32_t with_partial_rx, int32_t forc
         c->last_active_ms = tls_now_ms;
         c->rx_start_ms = 0;
         tls_active_conns++;
+        {
+            honk_shm_t *shm = atomic_load_explicit(&g_shm_ptr, memory_order_acquire);
+            if (shm) atomic_fetch_add_explicit(&shm->active_conns, 1, memory_order_relaxed);
+        }
         if (cfd > tls_max_fd_seen) tls_max_fd_seen = cfd;
     }
     if (with_partial_rx == 1) {
@@ -2216,4 +2363,95 @@ int32_t honk_env_set(sl_u8_shim name, sl_u8_shim val, int32_t overwrite) {
     if (val.len > 0) memcpy(vbuf, val.data, (size_t)val.len);
     vbuf[val.len] = '\0';
     return setenv(nbuf, vbuf, overwrite ? 1 : 0) == 0 ? 0 : -1;
+}
+
+/* Cross-worker shared-memory metrics accessors (exported to Goose). */
+void honk_shm_metrics_record(int64_t status, int64_t dur_ns) {
+    honk_shm_t *shm = honk_shm_ensure();
+    if (!shm) return;
+    if (status >= 200 && status < 300) {
+        atomic_fetch_add_explicit(&shm->req_2xx, 1, memory_order_relaxed);
+    } else if (status >= 300 && status < 400) {
+        atomic_fetch_add_explicit(&shm->req_3xx, 1, memory_order_relaxed);
+    } else if (status >= 400 && status < 500) {
+        atomic_fetch_add_explicit(&shm->req_4xx, 1, memory_order_relaxed);
+    } else if (status >= 500 && status < 600) {
+        atomic_fetch_add_explicit(&shm->req_5xx, 1, memory_order_relaxed);
+    } else {
+        atomic_fetch_add_explicit(&shm->req_other, 1, memory_order_relaxed);
+    }
+    int64_t d = dur_ns > 0 ? dur_ns : 0;
+    atomic_fetch_add_explicit(&shm->dur_count, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&shm->dur_sum_ns, d, memory_order_relaxed);
+    int idx = 12;
+    if (d <= 500000LL) idx = 0;
+    else if (d <= 1000000LL) idx = 1;
+    else if (d <= 5000000LL) idx = 2;
+    else if (d <= 10000000LL) idx = 3;
+    else if (d <= 25000000LL) idx = 4;
+    else if (d <= 50000000LL) idx = 5;
+    else if (d <= 100000000LL) idx = 6;
+    else if (d <= 250000000LL) idx = 7;
+    else if (d <= 500000000LL) idx = 8;
+    else if (d <= 1000000000LL) idx = 9;
+    else if (d <= 2500000000LL) idx = 10;
+    else if (d <= 5000000000LL) idx = 11;
+    atomic_fetch_add_explicit(&shm->buckets[idx], 1, memory_order_relaxed);
+}
+
+int64_t honk_shm_req_class(int64_t cls) {
+    honk_shm_t *shm = atomic_load_explicit(&g_shm_ptr, memory_order_acquire);
+    if (!shm) return 0;
+    if (cls == 2) return atomic_load_explicit(&shm->req_2xx, memory_order_relaxed);
+    if (cls == 3) return atomic_load_explicit(&shm->req_3xx, memory_order_relaxed);
+    if (cls == 4) return atomic_load_explicit(&shm->req_4xx, memory_order_relaxed);
+    if (cls == 5) return atomic_load_explicit(&shm->req_5xx, memory_order_relaxed);
+    return atomic_load_explicit(&shm->req_other, memory_order_relaxed);
+}
+
+int64_t honk_shm_dur_count(void) {
+    honk_shm_t *shm = atomic_load_explicit(&g_shm_ptr, memory_order_acquire);
+    return shm ? atomic_load_explicit(&shm->dur_count, memory_order_relaxed) : 0;
+}
+
+int64_t honk_shm_dur_sum_ns(void) {
+    honk_shm_t *shm = atomic_load_explicit(&g_shm_ptr, memory_order_acquire);
+    return shm ? atomic_load_explicit(&shm->dur_sum_ns, memory_order_relaxed) : 0;
+}
+
+int64_t honk_shm_bucket(int64_t idx) {
+    if (idx < 0 || idx >= 13) return 0;
+    honk_shm_t *shm = atomic_load_explicit(&g_shm_ptr, memory_order_acquire);
+    return shm ? atomic_load_explicit(&shm->buckets[idx], memory_order_relaxed) : 0;
+}
+
+int64_t honk_shm_active_conns(void) {
+    honk_shm_t *shm = atomic_load_explicit(&g_shm_ptr, memory_order_acquire);
+    return shm ? atomic_load_explicit(&shm->active_conns, memory_order_relaxed) : (int64_t)tls_active_conns;
+}
+
+int64_t honk_shm_workers_count(void) {
+    honk_shm_t *shm = atomic_load_explicit(&g_shm_ptr, memory_order_acquire);
+    if (!shm) return 1;
+    int64_t w = atomic_load_explicit(&shm->workers_count, memory_order_acquire);
+    return w > 0 ? w : 1;
+}
+
+void honk_shm_metrics_reset(void) {
+    honk_shm_t *shm = atomic_load_explicit(&g_shm_ptr, memory_order_acquire);
+    if (!shm) return;
+    atomic_store_explicit(&shm->req_2xx, 0, memory_order_relaxed);
+    atomic_store_explicit(&shm->req_3xx, 0, memory_order_relaxed);
+    atomic_store_explicit(&shm->req_4xx, 0, memory_order_relaxed);
+    atomic_store_explicit(&shm->req_5xx, 0, memory_order_relaxed);
+    atomic_store_explicit(&shm->req_other, 0, memory_order_relaxed);
+    atomic_store_explicit(&shm->dur_count, 0, memory_order_relaxed);
+    atomic_store_explicit(&shm->dur_sum_ns, 0, memory_order_relaxed);
+    for (int i = 0; i < 13; i++) {
+        atomic_store_explicit(&shm->buckets[i], 0, memory_order_relaxed);
+    }
+    atomic_store_explicit(&shm->accepted_total, 0, memory_order_relaxed);
+    atomic_store_explicit(&shm->rejected_conns, 0, memory_order_relaxed);
+    atomic_store_explicit(&shm->timed_out_conns, 0, memory_order_relaxed);
+    atomic_store_explicit(&shm->draining, 0, memory_order_release);
 }

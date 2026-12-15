@@ -597,6 +597,49 @@ inline fn get(app: Ctx&, route: const u8[:], body: const u8[:]) {
     app.get_text(route, body);
 }
 
+// Kubernetes liveness probe: `app.healthz()` -> 200 {"status":"ok"}.
+inline fn healthz(app: Ctx&, path: const u8[:] = "/healthz") {
+    app.get_json_raw(path, "{\"status\":\"ok\"}");
+}
+
+// Kubernetes readiness probe with dependency check closure:
+// `app.readyz() { db_ok }` or `app.readyz("/readyz") { ... }`.
+inline fn readyz<F>(app: Ctx&, path: const u8[:] = "/readyz") {
+    if app.handled { return; }
+    let ok = match_route(app, path);
+    if ok { app.path_matched = true; }
+    if (app.method == "GET" || app.head_only) && ok {
+        if honk_should_stop() != 0 || honk_is_draining() != 0 {
+            app.json_raw(503, "{\"status\":\"draining\"}");
+        } else if !F() {
+            app.json_raw(503, "{\"status\":\"unhealthy\"}");
+        } else {
+            app.json_raw(200, "{\"status\":\"ready\"}");
+        }
+        app.handled = true;
+    }
+}
+
+// Non-closure readiness probe: `app.readyz()` or `app.readyz("/readyz")`.
+inline fn readyz(app: Ctx&, path: const u8[:] = "/readyz") {
+    if app.handled { return; }
+    let ok = match_route(app, path);
+    if ok { app.path_matched = true; }
+    if (app.method == "GET" || app.head_only) && ok {
+        if honk_should_stop() != 0 || honk_is_draining() != 0 {
+            app.json_raw(503, "{\"status\":\"draining\"}");
+        } else {
+            app.json_raw(200, "{\"status\":\"ready\"}");
+        }
+        app.handled = true;
+    }
+}
+
+// Configure K8s graceful drain window in milliseconds (default 2000ms or $HONK_DRAIN_MS).
+inline fn set_drain_ms(ms: i32) {
+    honk_set_drain_ms(ms);
+}
+
 inline fn post<F>(app: Ctx&, route: const u8[:]) {
     if app.handled { return; }
     let ok = match_route(app, route);

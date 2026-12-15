@@ -223,3 +223,56 @@ helpers compile away completely so minimal binaries stay `~150 KiB`.
 | `m.metrics_render(out, prefix = "honk")` / `app.metrics_endpoint(m, prefix = "honk")` | Stream Prometheus text `0.0.4` (`_requests_total`, `_request_duration_seconds`, `_active_connections`) directly into `app.res` |
 | `honk::parse_traceparent(hdr) -> trace_id, parent_id, flags, ok` | Strict W3C Trace Context Level 1 parser (rejects version `ff`, uppercase, all-zero IDs) |
 | `app.trace_id()` / `app.traceparent_next(out)` / `app.propagate_trace()` | Extract or CSPRNG-generate W3C `trace-id`, build child `traceparent` for outbound microservice calls, or attach response header |
+
+## HTTP client resilience (`http/honk_http`)
+
+| API | Purpose |
+|---|---|
+| `http_pool_new(idle_ttl_ms)` / `http_pool_close(pool)` | 32-slot per-worker keep-alive pool (stale sockets auto-redial) |
+| `pool_get` / `pool_post_json` / `pool_put` / `pool_patch` / `pool_delete` | Pooled request helpers (optional `ca_file`, `client_cert`, `client_key`) |
+| `http_batch_new()` / `add(batch, method, url, body, ctype[, extra, ca, cert, key])` / `run(batch, out[, timeout_ms])` / `resp(batch, i)` | `poll()`-multiplexed fan-out, up to 16 concurrent HTTP/HTTPS requests |
+| `retry_cfg_default()` / `http_req_retry(...)` / `pool_req_retry(...)` | Exponential backoff, `Retry-After`, idempotency gate, deadline budget |
+| `cb_new(fail_threshold, reset_ms)` / `cb_allow` / `cb_record_ok` / `cb_record_fail` / `cb_state` | Closed -> Open -> HalfOpen circuit breaker |
+| `http_mtls_req(...)` | Request with PEM client certificate + private key |
+| `http_trace_hdr(traceparent, request_id, out)` | Build `traceparent` + `X-Request-Id` request headers |
+
+## Asymmetric JWT / JWKS (`jwks/honk_jwks`)
+
+| API | Purpose |
+|---|---|
+| `jwks_new(ttl_sec)` / `jwks_load_json(store, jwks_json)` / `jwks_is_stale(store)` | Fixed-slot 32-key JWKS cache (RS256 / ES256 / EdDSA) |
+| `jwks_verify(store, token, out_claims[, iss, aud, leeway])` | Verify against cached JWKS (rejects `none` / `HS*` confusion) |
+| `jwt_verify_pem(token, pem_pub, allowed_alg, out_claims[, iss, aud, leeway])` | Verify against a static PEM key with a pinned algorithm |
+| `jwks_claim_str(app, claims, key)` / `jwks_claim_int(app, claims, key)` | Zero-DOM claim reads |
+| `jwt_jwks(app, store[, iss, aud, leeway]) { claims => ... }` / `jwt_pem(app, pem, alg, ...) { ... }` | Scoped route/group guards |
+
+## Native TLS mTLS, h2c, & gRPC (`tls/`, `grpc/honk_grpc`)
+
+| API | Purpose |
+|---|---|
+| `listen_mtls` / `listen_mtls_workers` / `listen_mtls_at` | HTTPS server requiring (or optionally requesting) a client certificate |
+| `peer_verified(app)` / `peer_cn(app)` / `peer_subject(app)` | Verified client certificate identity |
+| `listen_h2c` / `listen_h2c_workers` / `listen_h2c_at` | Cleartext HTTP/2 prior-knowledge with HTTP/1.1 fallback |
+| `grpc(app, path) { req => ... }` / `grpc_ok(app, payload)` / `grpc_err(app, code, msg)` | Unary gRPC over h2/h2c (trailers via `X-Honk-Trailer-*`) |
+| `pb_write_varint` / `pb_write_tag` / `pb_write_bytes` / `pb_write_str` / `pb_read_varint` / `pb_read_tag` / `pb_read_bytes` / `pb_skip_field` | Protobuf wire helpers |
+
+## Redis Streams & locks (`redis/honk_redis`), NATS (`nats/honk_nats`)
+
+| API | Purpose |
+|---|---|
+| `xadd` / `xlen` / `xgroup_create` / `xreadgroup` / `xack` | Redis Streams producer/consumer groups |
+| `lock_acquire(r, key, token, ttl_ms)` / `lock_release(r, key, token)` | `SET NX PX` + atomic Lua compare-and-delete |
+| `nats_connect` / `nats_connect_url` / `nats_connect_tls` / `nats_ensure_connected` / `nats_close` | NATS TCP/TLS client |
+| `nats_pub` / `nats_hpub` / `nats_sub` / `nats_unsub` / `nats_next` | Publish, header publish, subscribe (queue groups), receive |
+| `nats_request(n, subject, payload, out[, timeout, headers])` / `nats_js_pub(n, subject, payload, ack_out[, timeout])` | Request-reply over `_INBOX` and JetStream acknowledged publish |
+
+## Multi-worker metrics, probes, & spans (`honk_metrics`, `honk_app`)
+
+| API | Purpose |
+|---|---|
+| `/metrics` counters | Aggregated across workers through shared memory; adds `honk_workers` |
+| `app.healthz([path])` | Liveness probe: always `200 {"status":"ok"}` |
+| `app.readyz([path])` / `app.readyz([path]) { dependency_ok }` | Readiness: `503` while draining or when the dependency check fails |
+| `honk::set_drain_ms(ms)` / `$HONK_DRAIN_MS` | Graceful drain window |
+| `honk::otel_otlp_span_json(out, service, name, trace_id, span_id[, parent], status, start_ns, end_ns)` | OTLP/HTTP `resourceSpans` JSON |
+| `app.span_log(service, route)` | One-line NDJSON span via `honk_log_line` |

@@ -59,7 +59,10 @@ class MiniRedis:
         self.ttls = {}
         self.hashes = {}
         self.lists = {}
-        self.subs = {}  # channel -> list[socket]
+        self.subs = {}     # channel -> list[socket]
+        self.streams = {}  # stream -> list[(id_bytes, field_bytes, val_bytes)]
+        self.groups = {}   # (stream, group) -> {"cursor": int, "pending": dict[id_bytes, (consumer, field, val)]}
+        self.stream_seq = 0
         self.stop_flag = False
 
     def handle(self, conn, tls_ctx=None):
@@ -111,6 +114,9 @@ class MiniRedis:
                     if b"EX" in opts:
                         idx = opts.index(b"EX")
                         ex = int(cmd[3 + idx + 1])
+                    elif b"PX" in opts:
+                        idx = opts.index(b"PX")
+                        ex = max(1, (int(cmd[3 + idx + 1]) + 999) // 1000)
                     with self.lock:
                         if nx and k in self.kv:
                             conn.sendall(b"$-1\r\n")
@@ -192,6 +198,120 @@ class MiniRedis:
                     for t in targets:
                         t.sendall(frame)
                     conn.sendall(f":{len(targets)}\r\n".encode())
+                elif op == b"XADD":
+                    stream = cmd[1]
+                    idx = 2
+                    maxlen = None
+                    if idx < len(cmd) and cmd[idx].upper() == b"MAXLEN":
+                        idx += 1
+                        if idx < len(cmd) and cmd[idx] == b"~":
+                            idx += 1
+                        maxlen = int(cmd[idx])
+                        idx += 1
+                    assert cmd[idx] == b"*", f"expected * id in XADD: {cmd!r}"
+                    field, val = cmd[idx + 1], cmd[idx + 2]
+                    with self.lock:
+                        self.stream_seq += 1
+                        eid = f"1700000000000-{self.stream_seq}".encode()
+                        entries = self.streams.setdefault(stream, [])
+                        entries.append((eid, field, val))
+                        if maxlen is not None and maxlen >= 0 and len(entries) > maxlen:
+                            del entries[: len(entries) - maxlen]
+                    conn.sendall(enc_bulk(eid))
+                elif op == b"XLEN":
+                    with self.lock:
+                        n = len(self.streams.get(cmd[1], []))
+                    conn.sendall(f":{n}\r\n".encode())
+                elif op == b"XGROUP" and len(cmd) >= 5 and cmd[1].upper() == b"CREATE":
+                    stream, group, start_id = cmd[2], cmd[3], cmd[4]
+                    mkstream = any(x.upper() == b"MKSTREAM" for x in cmd[5:])
+                    with self.lock:
+                        if (stream, group) in self.groups:
+                            conn.sendall(b"-BUSYGROUP Consumer Group name already exists\r\n")
+                        else:
+                            if mkstream:
+                                self.streams.setdefault(stream, [])
+                            entries = self.streams.get(stream, [])
+                            cursor = len(entries) if start_id == b"$" else 0
+                            self.groups[(stream, group)] = {"cursor": cursor, "pending": {}}
+                            conn.sendall(b"+OK\r\n")
+                elif op == b"XREADGROUP":
+                    assert cmd[1].upper() == b"GROUP"
+                    group, consumer = cmd[2], cmd[3]
+                    block_ms = 0
+                    i = 4
+                    while i < len(cmd) and cmd[i].upper() != b"STREAMS":
+                        if cmd[i].upper() == b"BLOCK":
+                            block_ms = int(cmd[i + 1])
+                            i += 2
+                        elif cmd[i].upper() == b"COUNT":
+                            i += 2
+                        else:
+                            i += 1
+                    stream, read_id = cmd[i + 1], cmd[i + 2]
+                    deadline = time.monotonic() + (block_ms / 1000.0 if block_ms > 0 else 0.0)
+                    found = None
+                    empty_pending = False
+                    err_msg = None
+                    while True:
+                        with self.lock:
+                            g = self.groups.get((stream, group))
+                            if g is None:
+                                err_msg = b"-NOGROUP No such key or consumer group\r\n"
+                                break
+                            entries = self.streams.get(stream, [])
+                            if read_id == b">":
+                                cur = g["cursor"]
+                                if cur < len(entries):
+                                    eid, fld, val = entries[cur]
+                                    g["cursor"] = cur + 1
+                                    g["pending"][eid] = (consumer, fld, val)
+                                    found = (eid, fld, val)
+                                    break
+                            else:
+                                for eid, (pc, fld, val) in g["pending"].items():
+                                    if pc == consumer:
+                                        found = (eid, fld, val)
+                                        break
+                                if found is not None:
+                                    break
+                                empty_pending = True
+                                break
+                        if block_ms <= 0 or time.monotonic() >= deadline:
+                            break
+                        time.sleep(0.01)
+                    if err_msg is not None:
+                        conn.sendall(err_msg)
+                    elif found is not None:
+                        eid, fld, val = found
+                        entry_frame = b"*2\r\n" + enc_bulk(eid) + b"*2\r\n" + enc_bulk(fld) + enc_bulk(val)
+                        stream_frame = b"*2\r\n" + enc_bulk(stream) + b"*1\r\n" + entry_frame
+                        conn.sendall(b"*1\r\n" + stream_frame)
+                    elif empty_pending:
+                        stream_frame = b"*2\r\n" + enc_bulk(stream) + b"*0\r\n"
+                        conn.sendall(b"*1\r\n" + stream_frame)
+                    else:
+                        conn.sendall(b"*-1\r\n")
+                elif op == b"XACK":
+                    stream, group, eid = cmd[1], cmd[2], cmd[3]
+                    with self.lock:
+                        g = self.groups.get((stream, group))
+                        acked = 1 if (g is not None and g["pending"].pop(eid, None) is not None) else 0
+                    conn.sendall(f":{acked}\r\n".encode())
+                elif op == b"EVAL":
+                    script = cmd[1]
+                    numkeys = int(cmd[2])
+                    assert numkeys == 1 and len(cmd) >= 5
+                    key, token = cmd[3], cmd[4]
+                    expected_script = b"if redis.call('get',KEYS[1])==ARGV[1] then return redis.call('del',KEYS[1]) else return 0 end"
+                    assert script == expected_script, f"unexpected EVAL script: {script!r}"
+                    with self.lock:
+                        if self.kv.get(key) == token:
+                            self.kv.pop(key, None)
+                            self.ttls.pop(key, None)
+                            conn.sendall(b":1\r\n")
+                        else:
+                            conn.sendall(b":0\r\n")
                 else:
                     conn.sendall(b"-ERR unknown command\r\n")
         except (OSError, EOFError, ssl.SSLError):

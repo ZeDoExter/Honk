@@ -192,5 +192,68 @@ fn main() {
     assert(!rbad_uok);
     rbad_u.redis_close();
 
-    print("ALL REDIS RESP2 + TLS CLIENT TESTS PASSED");
+    // 9. Redis Streams (XADD, XLEN, XGROUP CREATE + BUSYGROUP, XREADGROUP, XACK)
+    var rs, rs_ok = honk_redis::redis_connect("127.0.0.1", port, 2000);
+    assert(rs_ok);
+    var id_buf: u8[>..] = [];
+    var fld_buf: u8[>..] = [];
+    var val_buf: u8[>..] = [];
+
+    assert(rs.xgroup_create("events:orders", "workers", "0", true));
+    // Re-creating existing group handles BUSYGROUP cleanly and returns true
+    assert(rs.xgroup_create("events:orders", "workers", "0", true));
+
+    // Empty stream read (non-blocking and short blocking timeout) returns status 0
+    let _, _, _, xr_empty = rs.xreadgroup("workers", "c1", "events:orders", id_buf, fld_buf, val_buf);
+    assert(xr_empty == 0);
+    let _, _, _, xr_blk = rs.xreadgroup("workers", "c1", "events:orders", id_buf, fld_buf, val_buf, 40);
+    assert(xr_blk == 0);
+
+    let xid1, xok1 = rs.xadd("events:orders", "order", "o-101", id_buf);
+    let xid2, xok2 = rs.xadd("events:orders", "order", "o-102", id_buf);
+    assert(xok1 && xok2 && xid1.len > 0 && xid2.len > 0 && xid1 != xid2);
+    let slen, slen_ok = rs.xlen("events:orders");
+    assert(slen_ok && slen == 2);
+
+    let rid1, rf1, rv1, st_r1 = rs.xreadgroup("workers", "c1", "events:orders", id_buf, fld_buf, val_buf);
+    assert(st_r1 == 1 && rid1 == xid1 && rf1 == "order" && rv1 == "o-101");
+
+    // Pending entry can be re-read with read_id="0" before XACK
+    let pid1, pf1, pv1, st_p1 = rs.xreadgroup("workers", "c1", "events:orders", id_buf, fld_buf, val_buf, 0, "0");
+    assert(st_p1 == 1 && pid1 == xid1 && pf1 == "order" && pv1 == "o-101");
+
+    let ack1, ack1_ok = rs.xack("events:orders", "workers", xid1);
+    assert(ack1_ok && ack1 == 1);
+    let ack1_dup, ack1_dup_ok = rs.xack("events:orders", "workers", xid1);
+    assert(ack1_dup_ok && ack1_dup == 0);
+
+    let rid2, rf2, rv2, st_r2 = rs.xreadgroup("workers", "c2", "events:orders", id_buf, fld_buf, val_buf, 50);
+    assert(st_r2 == 1 && rid2 == xid2 && rf2 == "order" && rv2 == "o-102");
+    let ack2, ack2_ok = rs.xack("events:orders", "workers", xid2);
+    assert(ack2_ok && ack2 == 1);
+
+    // XADD with MAXLEN ~ 2 trims stream
+    let _, m1 = rs.xadd("events:orders", "order", "o-103", id_buf, 2);
+    let _, m2 = rs.xadd("events:orders", "order", "o-104", id_buf, 2);
+    assert(m1 && m2);
+    let slen2, slen2_ok = rs.xlen("events:orders");
+    assert(slen2_ok && slen2 == 2);
+
+    // 10. Safe Distributed Locks (SET key token NX PX ttl_ms + atomic EVAL release)
+    assert(!rs.lock_acquire("dlock:job", "tok-a", 0));
+    assert(rs.lock_acquire("dlock:job", "tok-a", 5000));
+    assert(!rs.lock_acquire("dlock:job", "tok-b", 5000));
+    // Wrong token MUST fail to release and keep lock held
+    assert(!rs.lock_release("dlock:job", "tok-b"));
+    assert(rs.exists("dlock:job"));
+    // Owner token releases atomically
+    assert(rs.lock_release("dlock:job", "tok-a"));
+    assert(!rs.exists("dlock:job"));
+    assert(!rs.lock_release("dlock:job", "tok-a"));
+    // Can be re-acquired by another owner now
+    assert(rs.lock_acquire("dlock:job", "tok-b", 5000));
+    assert(rs.lock_release("dlock:job", "tok-b"));
+    rs.redis_close();
+
+    print("ALL REDIS RESP2 + TLS + STREAMS + LOCKS TESTS PASSED");
 }

@@ -28,6 +28,33 @@ def gen_self_signed(tmp_dir, prefix, cn, san):
     return cert, key
 
 
+def gen_client_cert(tmp_dir, prefix, ca_cert, ca_key, cn):
+    csr = os.path.join(tmp_dir, f"{prefix}.csr")
+    cert = os.path.join(tmp_dir, f"{prefix}_cert.pem")
+    key = os.path.join(tmp_dir, f"{prefix}_key.pem")
+    ext = os.path.join(tmp_dir, f"{prefix}_ext.cnf")
+    with open(ext, "w") as f:
+        f.write("extendedKeyUsage=clientAuth\n")
+    subprocess.run(
+        [
+            "openssl", "req", "-new", "-newkey", "rsa:2048",
+            "-keyout", key, "-out", csr, "-nodes", "-subj", f"/CN={cn}",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [
+            "openssl", "x509", "-req", "-in", csr,
+            "-CA", ca_cert, "-CAkey", ca_key, "-CAcreateserial",
+            "-out", cert, "-days", "1", "-extfile", ext,
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return cert, key
+
+
 def read_http_req(conn):
     buf = bytearray()
     while b"\r\n\r\n" not in buf:
@@ -60,6 +87,82 @@ class MiniHttpServer:
         self.port2 = port2
         self.tls_port = tls_port
         self.stop_flag = False
+        self.lock = threading.Lock()
+        self.counters = {}
+        self.ka_accepts = 0
+        self.ka_reqs = 0
+
+    def next_count(self, key):
+        with self.lock:
+            n = self.counters.get(key, 0) + 1
+            self.counters[key] = n
+            return n
+
+    def get_count(self, key):
+        with self.lock:
+            return self.counters.get(key, 0)
+
+    def handle_ka(self, conn):
+        with self.lock:
+            self.ka_accepts += 1
+        drop_next = False
+        try:
+            conn.settimeout(5.0)
+            while not self.stop_flag:
+                req = read_http_req(conn)
+                if req is None:
+                    break
+                if drop_next:
+                    # Simulate server closing idle keep-alive socket right as client writes next request
+                    break
+                method, target, hdrs, _ = req
+                if target == "/ka-ping":
+                    with self.lock:
+                        self.ka_reqs += 1
+                        acc = self.ka_accepts
+                        reqs = self.ka_reqs
+                    b = f"accepts={acc}|reqs={reqs}".encode()
+                    conn.sendall(
+                        f"HTTP/1.1 200 OK\r\nContent-Length: {len(b)}\r\nConnection: keep-alive\r\n\r\n".encode()
+                        + b
+                    )
+                elif target == "/ka-chunked":
+                    conn.sendall(
+                        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n"
+                        b"d\r\nka-chunked-ok\r\n0\r\n\r\n"
+                    )
+                elif target == "/ka-close":
+                    b = b"ka-closed"
+                    conn.sendall(
+                        f"HTTP/1.1 200 OK\r\nContent-Length: {len(b)}\r\nConnection: close\r\n\r\n".encode()
+                        + b
+                    )
+                    break
+                elif target == "/ka-drop-after":
+                    b = b"drop-after"
+                    conn.sendall(
+                        f"HTTP/1.1 200 OK\r\nContent-Length: {len(b)}\r\nConnection: keep-alive\r\n\r\n".encode()
+                        + b
+                    )
+                    break
+                elif target == "/ka-stale-on-req":
+                    b = b"armed"
+                    conn.sendall(
+                        f"HTTP/1.1 200 OK\r\nContent-Length: {len(b)}\r\nConnection: keep-alive\r\n\r\n".encode()
+                        + b
+                    )
+                    drop_next = True
+                else:
+                    conn.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+                if hdrs.get("connection", "").lower() == "close":
+                    break
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
 
     def handle(self, conn, tls_ctx=None):
         try:
@@ -122,6 +225,56 @@ class MiniHttpServer:
             elif target == "/unix-ok":
                 b = b"unix-http-ok"
                 conn.sendall(f"HTTP/1.1 200 OK\r\nContent-Length: {len(b)}\r\nConnection: close\r\n\r\n".encode() + b)
+            elif target.startswith("/slow-chunked?"):
+                qs = dict(p.split("=", 1) for p in target.split("?", 1)[1].split("&") if "=" in p)
+                time.sleep(int(qs.get("ms", "150")) / 1000.0)
+                b = f"chunked-slow-{qs.get('id', '0')}".encode()
+                conn.sendall(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                    + f"{len(b):x}\r\n".encode() + b + b"\r\n0\r\n\r\n"
+                )
+            elif target.startswith("/slow?"):
+                qs = dict(p.split("=", 1) for p in target.split("?", 1)[1].split("&") if "=" in p)
+                time.sleep(int(qs.get("ms", "150")) / 1000.0)
+                b = f"slow-{qs.get('id', '0')}".encode()
+                conn.sendall(f"HTTP/1.1 200 OK\r\nContent-Length: {len(b)}\r\nConnection: close\r\n\r\n".encode() + b)
+            elif target.startswith("/flaky-503?"):
+                qs = dict(p.split("=", 1) for p in target.split("?", 1)[1].split("&") if "=" in p)
+                n = self.next_count("503_" + qs.get("key", ""))
+                if n <= 2:
+                    conn.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail")
+                else:
+                    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nok-503")
+            elif target.startswith("/flaky-429?"):
+                qs = dict(p.split("=", 1) for p in target.split("?", 1)[1].split("&") if "=" in p)
+                n = self.next_count("429_" + qs.get("key", ""))
+                ra = qs.get("ra", "1")
+                if n == 1:
+                    conn.sendall(
+                        f"HTTP/1.1 429 Too Many Requests\r\nRetry-After: {ra}\r\nContent-Length: 4\r\nConnection: close\r\n\r\nwait".encode()
+                    )
+                else:
+                    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nok-429")
+            elif target.startswith("/flaky-post?"):
+                qs = dict(p.split("=", 1) for p in target.split("?", 1)[1].split("&") if "=" in p)
+                n = self.next_count("post_" + qs.get("key", ""))
+                if n == 1:
+                    conn.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 9\r\nConnection: close\r\n\r\nfail-post")
+                else:
+                    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nok-post")
+            elif target.startswith("/flaky-count?"):
+                qs = dict(p.split("=", 1) for p in target.split("?", 1)[1].split("&") if "=" in p)
+                c = self.get_count("post_" + qs.get("key", ""))
+                b = str(c).encode()
+                conn.sendall(f"HTTP/1.1 200 OK\r\nContent-Length: {len(b)}\r\nConnection: close\r\n\r\n".encode() + b)
+            elif target == "/trace-echo":
+                tp = hdrs.get("traceparent", "")
+                rid = hdrs.get("x-request-id", "")
+                b = f"tp={tp}|rid={rid}".encode()
+                conn.sendall(f"HTTP/1.1 200 OK\r\nContent-Length: {len(b)}\r\nConnection: close\r\n\r\n".encode() + b)
+            elif target == "/mtls-ok":
+                b = b"mtls-verified"
+                conn.sendall(f"HTTP/1.1 200 OK\r\nContent-Length: {len(b)}\r\nConnection: close\r\n\r\n".encode() + b)
             else:
                 conn.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             if tls_ctx is not None:
@@ -138,7 +291,7 @@ class MiniHttpServer:
                 pass
 
 
-def serve_loop(sock, srv, tls_ctx=None):
+def serve_loop(sock, srv, tls_ctx=None, keep_alive=False):
     sock.settimeout(0.2)
     while not srv.stop_flag:
         try:
@@ -147,7 +300,9 @@ def serve_loop(sock, srv, tls_ctx=None):
             continue
         except OSError:
             break
-        threading.Thread(target=srv.handle, args=(conn, tls_ctx), daemon=True).start()
+        target = srv.handle_ka if keep_alive else srv.handle
+        args = (conn,) if keep_alive else (conn, tls_ctx)
+        threading.Thread(target=target, args=args, daemon=True).start()
 
 
 def make_listen_tcp():
@@ -166,6 +321,9 @@ def main():
     tmp_dir = tempfile.mkdtemp(prefix="honk_http_")
     ca_good, key_good = gen_self_signed(tmp_dir, "good", "localhost", "DNS:localhost,IP:127.0.0.1")
     ca_wrong, key_wrong = gen_self_signed(tmp_dir, "wrong", "wrong.example.test", "DNS:wrong.example.test")
+    client_ca_cert, client_ca_key = gen_self_signed(tmp_dir, "client_ca", "honk-client-ca", "DNS:client-ca")
+    client_good_cert, client_good_key = gen_client_cert(tmp_dir, "client_good", client_ca_cert, client_ca_key, "honk-client")
+    client_bad_cert, client_bad_key = gen_self_signed(tmp_dir, "client_bad", "untrusted-client", "DNS:untrusted")
 
     ctx_good = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx_good.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -175,10 +333,18 @@ def main():
     ctx_wrong.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx_wrong.load_cert_chain(ca_wrong, key_wrong)
 
+    ctx_mtls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx_mtls.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx_mtls.load_cert_chain(ca_good, key_good)
+    ctx_mtls.load_verify_locations(cafile=client_ca_cert)
+    ctx_mtls.verify_mode = ssl.CERT_REQUIRED
+
     s1, port1 = make_listen_tcp()
     s2, port2 = make_listen_tcp()
     s_tls, tls_port = make_listen_tcp()
     s_tls_wrong, tls_wrong_port = make_listen_tcp()
+    s_ka, ka_port = make_listen_tcp()
+    s_mtls, mtls_port = make_listen_tcp()
 
     unix_path = os.path.join(tmp_dir, "http.sock")
     su = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -192,6 +358,8 @@ def main():
         threading.Thread(target=serve_loop, args=(su, srv, None), daemon=True),
         threading.Thread(target=serve_loop, args=(s_tls, srv, ctx_good), daemon=True),
         threading.Thread(target=serve_loop, args=(s_tls_wrong, srv, ctx_wrong), daemon=True),
+        threading.Thread(target=serve_loop, args=(s_ka, srv, None, True), daemon=True),
+        threading.Thread(target=serve_loop, args=(s_mtls, srv, ctx_mtls), daemon=True),
     ]
     for t in threads:
         t.start()
@@ -199,7 +367,10 @@ def main():
     try:
         r = subprocess.run(
             [binary, str(port1), str(port2), unix_path,
-             str(tls_port), str(tls_wrong_port), ca_good, ca_wrong],
+             str(tls_port), str(tls_wrong_port), ca_good, ca_wrong,
+             str(ka_port), str(mtls_port),
+             client_good_cert, client_good_key,
+             client_bad_cert, client_bad_key],
             capture_output=True, text=True, timeout=30,
         )
         if r.returncode != 0:
@@ -211,7 +382,7 @@ def main():
         print(f"  {r.stdout.strip()}")
     finally:
         srv.stop_flag = True
-        for sock in (s1, s2, su, s_tls, s_tls_wrong):
+        for sock in (s1, s2, su, s_tls, s_tls_wrong, s_ka, s_mtls):
             sock.close()
         for t in threads:
             t.join(timeout=2)

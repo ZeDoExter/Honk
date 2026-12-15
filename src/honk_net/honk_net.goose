@@ -61,6 +61,16 @@ extern fn honk_tx_queued_count() -> i64;
 extern fn honk_shrink_sndbuf(fd: i32);
 extern fn honk_env_get(name: const u8[:], out: u8[>..]&) -> i64;
 extern fn honk_env_set(name: const u8[:], val: const u8[:], overwrite: i32) -> i32;
+extern fn honk_shm_metrics_record(status: i64, dur_ns: i64);
+extern fn honk_shm_req_class(cls: i64) -> i64;
+extern fn honk_shm_dur_count() -> i64;
+extern fn honk_shm_dur_sum_ns() -> i64;
+extern fn honk_shm_bucket(idx: i64) -> i64;
+extern fn honk_shm_active_conns() -> i64;
+extern fn honk_shm_workers_count() -> i64;
+extern fn honk_shm_metrics_reset();
+extern fn honk_is_draining() -> i32;
+extern fn honk_set_drain_ms(ms: i32);
 
 inline fn write_response(out: u8[>..]&, status: i64, status_text: const u8[:],
                          content_type: const u8[:], body: const u8[:],

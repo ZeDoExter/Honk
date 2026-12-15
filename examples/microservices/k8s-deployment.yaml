@@ -1,0 +1,120 @@
+# Microservices reference stack on Kubernetes.
+# Create the JWKS secret first:
+#   kubectl create secret generic honk-jwks --from-file=jwks.json
+apiVersion: v1
+kind: Service
+metadata:
+  name: users-svc
+spec:
+  selector:
+    app: users-svc
+  ports:
+    - port: 18081
+      targetPort: 18081
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: users-svc
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: users-svc
+  template:
+    metadata:
+      labels:
+        app: users-svc
+    spec:
+      containers:
+        - name: users-svc
+          image: honk-micro:latest
+          command: ["/app/users_svc", "18081"]
+          env:
+            - name: HONK_WORKERS
+              value: "auto"
+          ports:
+            - containerPort: 18081
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 18081
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 18081
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 50m
+              memory: 8Mi
+            limits:
+              memory: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gateway
+spec:
+  selector:
+    app: gateway
+  ports:
+    - port: 18080
+      targetPort: 18080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: gateway
+  template:
+    metadata:
+      labels:
+        app: gateway
+    spec:
+      terminationGracePeriodSeconds: 15
+      containers:
+        - name: gateway
+          image: honk-micro:latest
+          args:
+            - "18080"
+            - "http://users-svc:18081"
+            - "https://auth.example"
+            - "honk-api"
+            - "/etc/honk/jwks.json"
+          env:
+            - name: HONK_WORKERS
+              value: "auto"
+            - name: HONK_DRAIN_MS
+              value: "5000"
+          ports:
+            - containerPort: 18080
+          volumeMounts:
+            - name: jwks
+              mountPath: /etc/honk
+              readOnly: true
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 18080
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 18080
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 50m
+              memory: 8Mi
+            limits:
+              memory: 64Mi
+      volumes:
+        - name: jwks
+          secret:
+            secretName: honk-jwks

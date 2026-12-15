@@ -10,6 +10,7 @@
  */
 
 #include "honk_h2.h"
+#include "honk_rref.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -17,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/types.h>
 
 #pragma pack(push, 1)
@@ -49,7 +51,16 @@ extern void honk_tls_arm_epollout(int32_t fd);
 #define HTLS_TLS1_2_VERSION                 0x0303
 #define HTLS_TLSEXT_ERR_OK                  0
 #define HTLS_TLSEXT_ERR_NOACK               3
+#define HTLS_SSL_VERIFY_NONE                0x00
+#define HTLS_SSL_VERIFY_PEER                0x01
+#define HTLS_SSL_VERIFY_FAIL_IF_NO_PEER_CERT 0x02
+#define HTLS_X509_V_OK                      0L
+#define HTLS_NID_COMMON_NAME                13
 #define HTLS_MAX_FD                         65536
+#define H2C_PREFACE_LEN                     24
+
+static const uint8_t H2C_PREFACE[H2C_PREFACE_LEN] =
+    "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 typedef int (*htls_alpn_cb_t)(void *ssl, const unsigned char **out, unsigned char *outlen,
                               const unsigned char *in, unsigned int inlen, void *arg);
@@ -70,6 +81,14 @@ typedef int (*fn_ssl_read_t)(void *, void *, int);
 typedef int (*fn_ssl_write_t)(void *, const void *, int);
 typedef int (*fn_ssl_shutdown_t)(void *);
 typedef int (*fn_ssl_get_error_t)(const void *, int);
+typedef int (*fn_ctx_load_vfy_t)(void *, const char *, const char *);
+typedef void (*fn_ctx_set_vfy_t)(void *, int, void *);
+typedef void *(*fn_ssl_get_peer_cert_t)(const void *);
+typedef long (*fn_ssl_get_vfy_res_t)(const void *);
+typedef void (*fn_x509_free_t)(void *);
+typedef void *(*fn_x509_subj_t)(const void *);
+typedef char *(*fn_x509_oneline_t)(const void *, char *, int);
+typedef int (*fn_x509_nid_text_t)(void *, int, char *, int);
 
 static struct {
     void *dl;
@@ -81,6 +100,8 @@ static struct {
     fn_ctx_cert_t SSL_CTX_use_certificate_chain_file;
     fn_ctx_key_t SSL_CTX_use_PrivateKey_file;
     fn_ctx_check_t SSL_CTX_check_private_key;
+    fn_ctx_load_vfy_t SSL_CTX_load_verify_locations;
+    fn_ctx_set_vfy_t SSL_CTX_set_verify;
     fn_ssl_new_t SSL_new;
     fn_ssl_free_t SSL_free;
     fn_ssl_set_fd_t SSL_set_fd;
@@ -90,12 +111,20 @@ static struct {
     fn_ssl_write_t SSL_write;
     fn_ssl_shutdown_t SSL_shutdown;
     fn_ssl_get_error_t SSL_get_error;
+    fn_ssl_get_peer_cert_t SSL_get_peer_cert;
+    fn_ssl_get_vfy_res_t SSL_get_verify_result;
+    fn_x509_free_t X509_free;
+    fn_x509_subj_t X509_get_subject_name;
+    fn_x509_oneline_t X509_NAME_oneline;
+    fn_x509_nid_text_t X509_NAME_get_text_by_NID;
 } g_ssl;
 
 static __thread void *tls_ctx = NULL;
 static __thread void **tls_ssl_by_fd = NULL;
 static __thread uint8_t *tls_proto_by_fd = NULL; /* 0=detect, 1=h1, 2=h2 */
 static __thread honk_h2_conn_t **tls_h2_by_fd = NULL;
+static __thread uint8_t (*h2c_det_buf)[H2C_PREFACE_LEN] = NULL;
+static __thread uint8_t *h2c_det_len = NULL;
 
 static int load_libssl(void) {
     if (g_ssl.dl) return 0;
@@ -128,6 +157,8 @@ static int load_libssl(void) {
     LOAD_SYM(SSL_CTX_use_certificate_chain_file, "SSL_CTX_use_certificate_chain_file");
     LOAD_SYM(SSL_CTX_use_PrivateKey_file, "SSL_CTX_use_PrivateKey_file");
     LOAD_SYM(SSL_CTX_check_private_key, "SSL_CTX_check_private_key");
+    LOAD_SYM(SSL_CTX_load_verify_locations, "SSL_CTX_load_verify_locations");
+    LOAD_SYM(SSL_CTX_set_verify, "SSL_CTX_set_verify");
     LOAD_SYM(SSL_new, "SSL_new");
     LOAD_SYM(SSL_free, "SSL_free");
     LOAD_SYM(SSL_set_fd, "SSL_set_fd");
@@ -137,6 +168,21 @@ static int load_libssl(void) {
     LOAD_SYM(SSL_write, "SSL_write");
     LOAD_SYM(SSL_shutdown, "SSL_shutdown");
     LOAD_SYM(SSL_get_error, "SSL_get_error");
+    *(void **)(&g_ssl.SSL_get_peer_cert) = dlsym(h, "SSL_get1_peer_certificate");
+    if (!g_ssl.SSL_get_peer_cert) {
+        *(void **)(&g_ssl.SSL_get_peer_cert) = dlsym(h, "SSL_get_peer_certificate");
+    }
+    if (!g_ssl.SSL_get_peer_cert) {
+        fprintf(stderr, "honk_tls: missing symbol SSL_get1_peer_certificate/SSL_get_peer_certificate\n");
+        dlclose(h);
+        memset(&g_ssl, 0, sizeof(g_ssl));
+        return -1;
+    }
+    LOAD_SYM(SSL_get_verify_result, "SSL_get_verify_result");
+    LOAD_SYM(X509_free, "X509_free");
+    LOAD_SYM(X509_get_subject_name, "X509_get_subject_name");
+    LOAD_SYM(X509_NAME_oneline, "X509_NAME_oneline");
+    LOAD_SYM(X509_NAME_get_text_by_NID, "X509_NAME_get_text_by_NID");
 #undef LOAD_SYM
     g_ssl.dl = h;
     return 0;
@@ -289,6 +335,14 @@ static void htls_on_shutdown(void) {
         free(tls_proto_by_fd);
         tls_proto_by_fd = NULL;
     }
+    if (h2c_det_buf) {
+        free(h2c_det_buf);
+        h2c_det_buf = NULL;
+    }
+    if (h2c_det_len) {
+        free(h2c_det_len);
+        h2c_det_len = NULL;
+    }
     if (tls_ssl_by_fd) {
         for (int fd = 0; fd < HTLS_MAX_FD; fd++) {
             if (tls_ssl_by_fd[fd]) {
@@ -313,24 +367,26 @@ static const honk_tls_hooks_t g_htls_hooks = {
     htls_on_shutdown,
 };
 
-/* Initialize per-worker OpenSSL server context (TLS 1.2+ min) from PEM cert
- * chain and private key files, and attach TLS hooks into honk_shim.c.
- * Returns 0 on success, -1 on failure. */
-int32_t honk_tls_init(sl_u8_tls cert_path, sl_u8_tls key_path) {
-    if (!cert_path.data || cert_path.len <= 0 || cert_path.len >= 4096) return -1;
-    if (!key_path.data || key_path.len <= 0 || key_path.len >= 4096) return -1;
-    if (load_libssl() != 0) return -1;
+static int htls_copy_cpath(sl_u8_tls path, char *out, size_t cap) {
+    if (!path.data || path.len <= 0 || (size_t)path.len >= cap) return -1;
+    if (memchr(path.data, 0, (size_t)path.len) != NULL) return -1;
+    memcpy(out, path.data, (size_t)path.len);
+    out[path.len] = '\0';
+    return 0;
+}
 
+static void *htls_create_ctx(sl_u8_tls cert_path, sl_u8_tls key_path) {
     char cbuf[4096], kbuf[4096];
-    memcpy(cbuf, cert_path.data, (size_t)cert_path.len);
-    cbuf[cert_path.len] = '\0';
-    memcpy(kbuf, key_path.data, (size_t)key_path.len);
-    kbuf[key_path.len] = '\0';
+    if (htls_copy_cpath(cert_path, cbuf, sizeof(cbuf)) != 0 ||
+        htls_copy_cpath(key_path, kbuf, sizeof(kbuf)) != 0) {
+        return NULL;
+    }
+    if (load_libssl() != 0) return NULL;
 
     const void *meth = g_ssl.TLS_server_method();
-    if (!meth) return -1;
+    if (!meth) return NULL;
     void *ctx = g_ssl.SSL_CTX_new(meth);
-    if (!ctx) return -1;
+    if (!ctx) return NULL;
 
     /* Enforce TLS 1.2+ minimum; allow partial & moving non-blocking writes; negotiate ALPN h2 / http/1.1. */
     g_ssl.SSL_CTX_ctrl(ctx, HTLS_CTRL_SET_MIN_PROTO_VERSION, HTLS_TLS1_2_VERSION, NULL);
@@ -342,23 +398,248 @@ int32_t honk_tls_init(sl_u8_tls cert_path, sl_u8_tls key_path) {
         g_ssl.SSL_CTX_use_PrivateKey_file(ctx, kbuf, HTLS_FILETYPE_PEM) != 1 ||
         g_ssl.SSL_CTX_check_private_key(ctx) != 1) {
         g_ssl.SSL_CTX_free(ctx);
-        return -1;
+        return NULL;
     }
+    return ctx;
+}
 
-    if (!tls_ssl_by_fd) {
-        tls_ssl_by_fd = (void **)calloc(HTLS_MAX_FD, sizeof(void *));
-        tls_proto_by_fd = (uint8_t *)calloc(HTLS_MAX_FD, sizeof(uint8_t));
-        tls_h2_by_fd = (honk_h2_conn_t **)calloc(HTLS_MAX_FD, sizeof(honk_h2_conn_t *));
-        if (!tls_ssl_by_fd || !tls_proto_by_fd || !tls_h2_by_fd) {
-            free(tls_ssl_by_fd); tls_ssl_by_fd = NULL;
-            free(tls_proto_by_fd); tls_proto_by_fd = NULL;
-            free(tls_h2_by_fd); tls_h2_by_fd = NULL;
-            g_ssl.SSL_CTX_free(ctx);
-            return -1;
-        }
+static int htls_install_ctx(void *ctx) {
+    if (!tls_ssl_by_fd) tls_ssl_by_fd = (void **)calloc(HTLS_MAX_FD, sizeof(void *));
+    if (!tls_proto_by_fd) tls_proto_by_fd = (uint8_t *)calloc(HTLS_MAX_FD, sizeof(uint8_t));
+    if (!tls_h2_by_fd) tls_h2_by_fd = (honk_h2_conn_t **)calloc(HTLS_MAX_FD, sizeof(honk_h2_conn_t *));
+    if (!tls_ssl_by_fd || !tls_proto_by_fd || !tls_h2_by_fd) {
+        htls_on_shutdown();
+        g_ssl.SSL_CTX_free(ctx);
+        return -1;
     }
     if (tls_ctx) g_ssl.SSL_CTX_free(tls_ctx);
     tls_ctx = ctx;
     honk_register_tls_hooks(&g_htls_hooks);
+    return 0;
+}
+
+/* Initialize per-worker OpenSSL server context (TLS 1.2+ min) from PEM cert
+ * chain and private key files, and attach TLS hooks into honk_shim.c.
+ * Returns 0 on success, -1 on failure. */
+int32_t honk_tls_init(sl_u8_tls cert_path, sl_u8_tls key_path) {
+    void *ctx = htls_create_ctx(cert_path, key_path);
+    if (!ctx) return -1;
+    return htls_install_ctx(ctx);
+}
+
+/* Initialize per-worker OpenSSL mTLS server context with client CA verification.
+ * require_client_cert != 0 enforces SSL_VERIFY_FAIL_IF_NO_PEER_CERT. */
+int32_t honk_tls_init_mtls(sl_u8_tls cert_path, sl_u8_tls key_path,
+                           sl_u8_tls client_ca_path, int32_t require_client_cert) {
+    char cabuf[4096];
+    if (htls_copy_cpath(client_ca_path, cabuf, sizeof(cabuf)) != 0) return -1;
+    void *ctx = htls_create_ctx(cert_path, key_path);
+    if (!ctx) return -1;
+
+    if (g_ssl.SSL_CTX_load_verify_locations(ctx, cabuf, NULL) != 1) {
+        g_ssl.SSL_CTX_free(ctx);
+        return -1;
+    }
+    int mode = HTLS_SSL_VERIFY_PEER | (require_client_cert ? HTLS_SSL_VERIFY_FAIL_IF_NO_PEER_CERT : 0);
+    g_ssl.SSL_CTX_set_verify(ctx, mode, NULL);
+    return htls_install_ctx(ctx);
+}
+
+int32_t honk_tls_peer_verified(int32_t fd) {
+    if (!tls_ssl_by_fd || fd < 0 || fd >= HTLS_MAX_FD || !tls_ssl_by_fd[fd]) return 0;
+    void *ssl = tls_ssl_by_fd[fd];
+    if (!g_ssl.SSL_get_peer_cert || !g_ssl.X509_free || !g_ssl.SSL_get_verify_result) return 0;
+    void *cert = g_ssl.SSL_get_peer_cert(ssl);
+    if (!cert) return 0;
+    long vr = g_ssl.SSL_get_verify_result(ssl);
+    g_ssl.X509_free(cert);
+    return (vr == HTLS_X509_V_OK) ? 1 : 0;
+}
+
+int64_t honk_tls_peer_cn(int32_t fd, gs_rref out) {
+    if (!tls_ssl_by_fd || fd < 0 || fd >= HTLS_MAX_FD || !tls_ssl_by_fd[fd]) return 0;
+    void *ssl = tls_ssl_by_fd[fd];
+    if (!g_ssl.SSL_get_peer_cert || !g_ssl.X509_free ||
+        !g_ssl.X509_get_subject_name || !g_ssl.X509_NAME_get_text_by_NID) return 0;
+    if (g_ssl.SSL_get_verify_result(ssl) != HTLS_X509_V_OK) return 0;
+    void *cert = g_ssl.SSL_get_peer_cert(ssl);
+    if (!cert) return 0;
+    int64_t ret = 0;
+    void *subj = g_ssl.X509_get_subject_name(cert);
+    if (subj) {
+        char buf[512];
+        int n = g_ssl.X509_NAME_get_text_by_NID(subj, HTLS_NID_COMMON_NAME, buf, (int)sizeof(buf));
+        if (n > 0) {
+            if (n >= (int)sizeof(buf)) n = (int)sizeof(buf) - 1;
+            honk_rref_append(out, buf, (int64_t)n);
+            ret = (int64_t)n;
+        }
+    }
+    g_ssl.X509_free(cert);
+    return ret;
+}
+
+int64_t honk_tls_peer_subject(int32_t fd, gs_rref out) {
+    if (!tls_ssl_by_fd || fd < 0 || fd >= HTLS_MAX_FD || !tls_ssl_by_fd[fd]) return 0;
+    void *ssl = tls_ssl_by_fd[fd];
+    if (!g_ssl.SSL_get_peer_cert || !g_ssl.X509_free ||
+        !g_ssl.X509_get_subject_name || !g_ssl.X509_NAME_oneline) return 0;
+    if (g_ssl.SSL_get_verify_result(ssl) != HTLS_X509_V_OK) return 0;
+    void *cert = g_ssl.SSL_get_peer_cert(ssl);
+    if (!cert) return 0;
+    int64_t ret = 0;
+    void *subj = g_ssl.X509_get_subject_name(cert);
+    if (subj) {
+        char buf[1024];
+        if (g_ssl.X509_NAME_oneline(subj, buf, (int)sizeof(buf))) {
+            size_t n = strlen(buf);
+            if (n > 0) {
+                honk_rref_append(out, buf, (int64_t)n);
+                ret = (int64_t)n;
+            }
+        }
+    }
+    g_ssl.X509_free(cert);
+    return ret;
+}
+
+/* --- Cleartext HTTP/2 (h2c prior-knowledge) with seamless HTTP/1.1 fallback --- */
+
+static ssize_t h2c_raw_read(void *ssl, int fd, void *buf, size_t len) {
+    (void)ssl;
+    ssize_t n;
+    do {
+        n = recv(fd, buf, len, 0);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0 && errno == EWOULDBLOCK) errno = EAGAIN;
+    return n;
+}
+
+static ssize_t h2c_raw_write(void *ssl, int fd, const void *buf, size_t len) {
+    (void)ssl;
+    ssize_t n;
+    do {
+        n = send(fd, buf, len, MSG_NOSIGNAL);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        honk_tls_arm_epollout((int32_t)fd);
+        errno = EAGAIN;
+    }
+    return n;
+}
+
+static int h2c_on_accept(int fd) {
+    if (!tls_proto_by_fd || !tls_h2_by_fd || fd < 0 || fd >= HTLS_MAX_FD) return -1;
+    tls_proto_by_fd[fd] = 0;
+    tls_h2_by_fd[fd] = NULL;
+    if (h2c_det_len) h2c_det_len[fd] = 0;
+    return 0;
+}
+
+static ssize_t h2c_on_recv(int fd, void *buf, size_t len) {
+    if (!tls_proto_by_fd || fd < 0 || fd >= HTLS_MAX_FD) {
+        errno = EBADF;
+        return -1;
+    }
+    if (tls_proto_by_fd[fd] == 2 && tls_h2_by_fd[fd]) {
+        return honk_h2_on_recv(tls_h2_by_fd[fd], buf, len);
+    }
+    if (tls_proto_by_fd[fd] == 1) {
+        return h2c_raw_read(NULL, fd, buf, len);
+    }
+    /* Proto == 0: detect 24-byte HTTP/2 connection preface or fall back to HTTP/1.1. */
+    while (h2c_det_len[fd] < H2C_PREFACE_LEN) {
+        size_t prev = (size_t)h2c_det_len[fd];
+        if (len <= prev) {
+            errno = EINVAL;
+            return -1;
+        }
+        ssize_t n = h2c_raw_read(NULL, fd, (uint8_t *)buf + prev, len - prev);
+        if (n == 0) {
+            if (prev > 0) {
+                memcpy(buf, h2c_det_buf[fd], prev);
+                h2c_det_len[fd] = 0;
+                tls_proto_by_fd[fd] = 1;
+                return (ssize_t)prev;
+            }
+            return 0;
+        }
+        if (n < 0) {
+            return -1;
+        }
+        if (prev > 0) {
+            memcpy(buf, h2c_det_buf[fd], prev);
+        }
+        size_t total = prev + (size_t)n;
+        size_t cmp_n = total < H2C_PREFACE_LEN ? total : H2C_PREFACE_LEN;
+        if (memcmp(buf, H2C_PREFACE, cmp_n) != 0) {
+            h2c_det_len[fd] = 0;
+            tls_proto_by_fd[fd] = 1;
+            return (ssize_t)total;
+        }
+        if (total < H2C_PREFACE_LEN) {
+            memcpy(h2c_det_buf[fd], buf, total);
+            h2c_det_len[fd] = (uint8_t)total;
+            continue;
+        }
+        h2c_det_len[fd] = 0;
+        honk_h2_conn_t *h2 = honk_h2_new(NULL, fd, h2c_raw_read, h2c_raw_write);
+        if (!h2) {
+            errno = ENOMEM;
+            return -1;
+        }
+        tls_h2_by_fd[fd] = h2;
+        tls_proto_by_fd[fd] = 2;
+        if (honk_h2_feed(h2, (const uint8_t *)buf, total) < 0) {
+            errno = ENOMEM;
+            return -1;
+        }
+        return honk_h2_on_recv(h2, buf, len);
+    }
+    errno = EAGAIN;
+    return -1;
+}
+
+static ssize_t h2c_on_send(int fd, const void *buf, size_t len) {
+    if (!tls_proto_by_fd || fd < 0 || fd >= HTLS_MAX_FD) {
+        errno = EBADF;
+        return -1;
+    }
+    if (tls_proto_by_fd[fd] == 2 && tls_h2_by_fd[fd]) {
+        return honk_h2_on_send(tls_h2_by_fd[fd], buf, len);
+    }
+    return h2c_raw_write(NULL, fd, buf, len);
+}
+
+static void h2c_on_close(int fd) {
+    if (fd < 0 || fd >= HTLS_MAX_FD) return;
+    if (tls_h2_by_fd && tls_h2_by_fd[fd]) {
+        honk_h2_free(tls_h2_by_fd[fd]);
+        tls_h2_by_fd[fd] = NULL;
+    }
+    if (tls_proto_by_fd) tls_proto_by_fd[fd] = 0;
+    if (h2c_det_len) h2c_det_len[fd] = 0;
+}
+
+static const honk_tls_hooks_t g_h2c_hooks = {
+    h2c_on_accept,
+    h2c_on_recv,
+    h2c_on_send,
+    h2c_on_close,
+    htls_on_shutdown,
+};
+
+/* Initialize per-worker cleartext h2c prior-knowledge hooks (with HTTP/1.1 fallback).
+ * Returns 0 on success, -1 on failure. */
+int32_t honk_h2c_init(void) {
+    if (!tls_proto_by_fd) tls_proto_by_fd = (uint8_t *)calloc(HTLS_MAX_FD, sizeof(uint8_t));
+    if (!tls_h2_by_fd) tls_h2_by_fd = (honk_h2_conn_t **)calloc(HTLS_MAX_FD, sizeof(honk_h2_conn_t *));
+    if (!h2c_det_buf) h2c_det_buf = (uint8_t (*)[H2C_PREFACE_LEN])calloc(HTLS_MAX_FD, H2C_PREFACE_LEN);
+    if (!h2c_det_len) h2c_det_len = (uint8_t *)calloc(HTLS_MAX_FD, sizeof(uint8_t));
+    if (!tls_proto_by_fd || !tls_h2_by_fd || !h2c_det_buf || !h2c_det_len) {
+        htls_on_shutdown();
+        return -1;
+    }
+    honk_register_tls_hooks(&g_h2c_hooks);
     return 0;
 }

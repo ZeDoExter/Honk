@@ -1,5 +1,7 @@
 // test/test_http.goose -- exercises opt-in `http/` outbound HTTP/1.1 + HTTPS client.
-// Usage: ./test_http <port1> <port2> <unix_sock_path> <tls_port> <tls_wrong_port> <ca_good> <ca_wrong>
+// Usage: ./test_http <port1> <port2> <unix_sock_path> <tls_port> <tls_wrong_port>
+//                      <ca_good> <ca_wrong> <ka_port> <mtls_port>
+//                      <client_cert> <client_key> <bad_client_cert> <bad_client_key>
 
 import std;
 import os;
@@ -25,7 +27,7 @@ fn build_tls_url(host: const u8[:], port: const u8[:], path: const u8[:], out: u
 
 fn main() {
     let a = args();
-    assert(a.len >= 8);
+    assert(a.len >= 14);
     let p1 = a[1];
     let p2 = a[2];
     let unix_path = a[3];
@@ -33,6 +35,12 @@ fn main() {
     let ptls_wrong = a[5];
     let ca_good = a[6];
     let ca_wrong = a[7];
+    let pka = a[8];
+    let pmtls = a[9];
+    let ccert = a[10];
+    let ckey = a[11];
+    let bcert = a[12];
+    let bkey = a[13];
 
     var ubuf: u8[>..] = [];
     var out: u8[>..] = [];
@@ -160,6 +168,124 @@ fn main() {
     // 9. Unix domain socket HTTP (`http_unix`)
     let ru, oku = honk_http::http_unix(unix_path, "GET", "/unix-ok", "", "", out);
     assert(oku && ru.status == 200 && ru.body(out[..]) == "unix-http-ok");
+
+    // 10. Keep-alive pool: 5 sequential requests reuse ONE accepted TCP connection.
+    var pool = honk_http::http_pool_new();
+    for i in 5 {
+        let rk, okk = honk_http::pool_get(pool, build_url(pka, "/ka-ping", ubuf), out);
+        assert(okk && rk.status == 200);
+        if i == 4 {
+            assert(rk.body(out[..]) == "accepts=1|reqs=5");
+        }
+    }
+
+    // Stale pooled socket: the peer closes right after replying; the next call
+    // must detect it (liveness check or stale-EOF redial) and succeed on a new fd.
+    let rst, okst = honk_http::pool_get(pool, build_url(pka, "/ka-stale-on-req", ubuf), out);
+    assert(okst && rst.body(out[..]) == "armed");
+    let rka, okka = honk_http::pool_get(pool, build_url(pka, "/ka-ping", ubuf), out);
+    assert(okka && rka.body(out[..]) == "accepts=2|reqs=6");
+    honk_http::http_pool_close(pool);
+
+    // 11. Concurrent fan-out: 3 x 150 ms upstreams finish in ~150 ms, not 450 ms.
+    var batch = honk_http::http_batch_new();
+    honk_http::add(batch, "GET", build_url(p1, "/slow?ms=150&id=1", ubuf), "", "");
+    honk_http::add(batch, "GET", build_url(p1, "/slow?ms=150&id=2", ubuf), "", "");
+    honk_http::add(batch, "GET", build_url(p1, "/slow?ms=150&id=3", ubuf), "", "");
+    let t0 = honk_http::hsock_now_ms();
+    assert(honk_http::run(batch, out));
+    let elapsed = honk_http::hsock_now_ms() - t0;
+    assert(elapsed < 320);
+    let br0 = honk_http::resp(batch, 0);
+    let br1 = honk_http::resp(batch, 1);
+    let br2 = honk_http::resp(batch, 2);
+    assert(br0.body(out[..]) == "slow-1");
+    assert(br1.body(out[..]) == "slow-2");
+    assert(br2.body(out[..]) == "slow-3");
+
+    // The same batch engine handles HTTPS slots.
+    var batch_tls = honk_http::http_batch_new();
+    honk_http::add(batch_tls, "GET", build_tls_url("127.0.0.1", ptls, "/hello?x=batch", ubuf), "", "", "", ca_good);
+    assert(honk_http::run(batch_tls, out));
+    let btr = honk_http::resp(batch_tls, 0);
+    assert(btr.status == 200);
+    assert(btr.body(out[..]) == "hello x=batch");
+
+    // 12. Retry with exponential backoff + Retry-After; idempotency gate.
+    var rcfg = honk_http::retry_cfg_default();
+    rcfg.max_attempts = 3;
+    rcfg.base_backoff_ms = 10;
+    rcfg.max_backoff_ms = 20;
+
+    let r503, ok503 = honk_http::http_req_retry(
+        "GET", build_url(p1, "/flaky-503?key=retry-a", ubuf), "", "", out, rcfg,
+    );
+    assert(ok503 && r503.status == 200 && r503.body(out[..]) == "ok-503");
+
+    let r429, ok429 = honk_http::http_req_retry(
+        "GET", build_url(p1, "/flaky-429?key=retry-b&ra=0", ubuf), "", "", out, rcfg,
+    );
+    assert(ok429 && r429.status == 200 && r429.body(out[..]) == "ok-429");
+
+    // POST is not retried by default ...
+    let rp1, okp1 = honk_http::http_req_retry(
+        "POST", build_url(p1, "/flaky-post?key=post-a", ubuf), "x", "text/plain", out, rcfg,
+    );
+    assert(okp1 && rp1.status == 503);
+    // ... unless explicitly allowed.
+    var rcfg2 = rcfg;
+    rcfg2.retry_non_idempotent = true;
+    let rp2, okp2 = honk_http::http_req_retry(
+        "POST", build_url(p1, "/flaky-post?key=post-b", ubuf), "x", "text/plain", out, rcfg2,
+    );
+    assert(okp2 && rp2.status == 200 && rp2.body(out[..]) == "ok-post");
+
+    // Pooled retry variant.
+    var pool2 = honk_http::http_pool_new();
+    let rpr, okpr = honk_http::pool_req_retry(
+        pool2, "GET", build_url(p1, "/flaky-503?key=pool-a", ubuf), "", "", out, rcfg,
+    );
+    assert(okpr && rpr.status == 200);
+    honk_http::http_pool_close(pool2);
+
+    // 13. Circuit breaker: Closed -> Open -> HalfOpen (single probe) -> Closed.
+    var cb = honk_http::cb_new(2, 0);
+    assert(honk_http::cb_allow(cb));
+    honk_http::cb_record_fail(cb);
+    assert(honk_http::cb_allow(cb));
+    honk_http::cb_record_fail(cb);          // threshold reached -> Open
+    assert(honk_http::cb_allow(cb));         // reset timeout 0 -> HalfOpen probe admitted
+    assert(!honk_http::cb_allow(cb));        // only one probe in flight
+    honk_http::cb_record_fail(cb);           // probe failed -> Open again
+    assert(honk_http::cb_allow(cb));
+    honk_http::cb_record_ok(cb);
+    assert(honk_http::cb_state(cb) == honk_http::CB_CLOSED);
+    assert(honk_http::cb_allow(cb));
+
+    // 14. Outbound mTLS: trusted client cert succeeds; untrusted/missing cert fails closed.
+    let rmt, okmt = honk_http::http_mtls_req(
+        "GET", build_tls_url("127.0.0.1", pmtls, "/mtls-ok", ubuf), "", "", out, ca_good, ccert, ckey,
+    );
+    assert(okmt && rmt.status == 200 && rmt.body(out[..]) == "mtls-verified");
+
+    var rmt_bad, okmt_bad = honk_http::http_mtls_req(
+        "GET", build_tls_url("127.0.0.1", pmtls, "/mtls-ok", ubuf), "", "", out, ca_good, bcert, bkey,
+    );
+    assert(!okmt_bad);
+
+    var rmt_none, okmt_none = honk_http::http_get(
+        build_tls_url("127.0.0.1", pmtls, "/mtls-ok", ubuf), out, "", 5000, ca_good,
+    );
+    assert(!okmt_none);
+
+    // 15. Trace/request-id propagation helper.
+    var hbuf: u8[>..] = [];
+    let th = honk_http::http_trace_hdr(
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", "rid-abc", hbuf,
+    );
+    let rtr, oktr = honk_http::http_get(build_url(p1, "/trace-echo", ubuf), out, th);
+    assert(oktr && rtr.body(out[..]) ==
+        "tp=00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01|rid=rid-abc");
 
     print("ALL OUTBOUND HTTP/1.1 + HTTPS CLIENT TESTS PASSED");
 }

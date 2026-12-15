@@ -17,6 +17,7 @@ namespace honk;
 
 import std;
 import os;
+import json;
 import src.honk_net.honk_net;
 import src.honk_ctx.honk_ctx;
 
@@ -147,6 +148,7 @@ struct Metrics {
     dur_count: i64,
     dur_sum_ns: i64,
     buckets: i64[13],
+    use_shm: bool,
 }
 
 fn metrics_new() -> Metrics {
@@ -154,12 +156,13 @@ fn metrics_new() -> Metrics {
         req_2xx: 0, req_3xx: 0, req_4xx: 0, req_5xx: 0, req_other: 0,
         dur_count: 0, dur_sum_ns: 0,
         buckets: [0; 13],
+        use_shm: false,
     };
 }
 
 // Start per-request latency timer (idempotent with `app.server_timing()`).
 inline fn metrics_begin(m: Metrics&, app: Ctx&) {
-    let _ = m.dur_count;
+    if app.fd >= 0 { m.use_shm = true; }
     if app.t0_ns == 0 {
         app.t0_ns = honk_now_ns();
     }
@@ -198,7 +201,12 @@ fn metrics_record_raw(m: Metrics&, status: i64, dur_ns: i64) {
 // Record the finalized request status and duration (call inside `app.after() { ... }`).
 inline fn metrics_record(m: Metrics&, app: Ctx&) {
     let dt = if app.t0_ns > 0 { honk_now_ns() - app.t0_ns } else { 0 };
-    metrics_record_raw(m, app.status, dt);
+    if app.fd >= 0 {
+        m.use_shm = true;
+        honk_shm_metrics_record(app.status, dt);
+    } else {
+        metrics_record_raw(m, app.status, dt);
+    }
 }
 
 fn metrics_append_ns_sec(out: u8[>..]&, ns: i64) {
@@ -241,22 +249,32 @@ fn metrics_append_counter(out: u8[>..]&, pfx: const u8[:], cls: const u8[:], val
 // Render Prometheus text exposition format 0.0.4 into `out`.
 fn metrics_render(m: Metrics&, out: u8[>..]&, prefix: const u8[:] = "honk") {
     let pfx = if prefix.len > 0 { prefix } else { "honk" };
+    let r2 = if m.use_shm { honk_shm_req_class(2) } else { m.req_2xx };
+    let r3 = if m.use_shm { honk_shm_req_class(3) } else { m.req_3xx };
+    let r4 = if m.use_shm { honk_shm_req_class(4) } else { m.req_4xx };
+    let r5 = if m.use_shm { honk_shm_req_class(5) } else { m.req_5xx };
+    let ro = if m.use_shm { honk_shm_req_class(0) } else { m.req_other };
+    let dsum = if m.use_shm { honk_shm_dur_sum_ns() } else { m.dur_sum_ns };
+    let dcnt = if m.use_shm { honk_shm_dur_count() } else { m.dur_count };
+    let aconns = if m.use_shm { honk_shm_active_conns() } else { honk_active_conns() as! i64 };
+    let wcnt = if m.use_shm { honk_shm_workers_count() } else { 1 };
 
     out.append("# HELP "); out.append(pfx); out.append("_requests_total Total HTTP requests by status class.\n");
     out.append("# TYPE "); out.append(pfx); out.append("_requests_total counter\n");
-    metrics_append_counter(out, pfx, "2xx", m.req_2xx);
-    metrics_append_counter(out, pfx, "3xx", m.req_3xx);
-    metrics_append_counter(out, pfx, "4xx", m.req_4xx);
-    metrics_append_counter(out, pfx, "5xx", m.req_5xx);
-    if m.req_other > 0 {
-        metrics_append_counter(out, pfx, "other", m.req_other);
+    metrics_append_counter(out, pfx, "2xx", r2);
+    metrics_append_counter(out, pfx, "3xx", r3);
+    metrics_append_counter(out, pfx, "4xx", r4);
+    metrics_append_counter(out, pfx, "5xx", r5);
+    if ro > 0 {
+        metrics_append_counter(out, pfx, "other", ro);
     }
 
     out.append("# HELP "); out.append(pfx); out.append("_request_duration_seconds HTTP request latency histogram.\n");
     out.append("# TYPE "); out.append(pfx); out.append("_request_duration_seconds histogram\n");
     var cum: i64 = 0;
     for i in METRICS_NBUCKETS {
-        cum = cum + m.buckets[i];
+        let bv = if m.use_shm { honk_shm_bucket(i) } else { m.buckets[i] };
+        cum = cum + bv;
         out.append(pfx);
         out.append("_request_duration_seconds_bucket{le=\"");
         out.append(metrics_bucket_label(i));
@@ -265,25 +283,125 @@ fn metrics_render(m: Metrics&, out: u8[>..]&, prefix: const u8[:] = "honk") {
         out.push('\n');
     }
     out.append(pfx); out.append("_request_duration_seconds_sum ");
-    metrics_append_ns_sec(out, m.dur_sum_ns);
+    metrics_append_ns_sec(out, dsum);
     out.push('\n');
     out.append(pfx); out.append("_request_duration_seconds_count ");
-    format(out, m.dur_count);
+    format(out, dcnt);
     out.push('\n');
 
-    out.append("# HELP "); out.append(pfx); out.append("_active_connections Current open connections in this worker.\n");
+    out.append("# HELP "); out.append(pfx); out.append("_active_connections Current open connections across all workers.\n");
     out.append("# TYPE "); out.append(pfx); out.append("_active_connections gauge\n");
     out.append(pfx); out.append("_active_connections ");
-    format(out, honk_active_conns() as! i64);
+    format(out, aconns);
+    out.push('\n');
+
+    out.append("# HELP "); out.append(pfx); out.append("_workers Number of worker processes.\n");
+    out.append("# TYPE "); out.append(pfx); out.append("_workers gauge\n");
+    out.append(pfx); out.append("_workers ");
+    format(out, wcnt);
     out.push('\n');
 }
 
 // Stage a `200 OK` Prometheus `/metrics` response straight into `app.res`.
 inline fn metrics_endpoint(app: Ctx&, m: Metrics&, prefix: const u8[:] = "honk") {
+    if app.fd >= 0 { m.use_shm = true; }
     let start = app.res.len;
     metrics_render(m, app.res, prefix);
     app.status = 200;
     app.ctype = "text/plain; version=0.0.4; charset=utf-8";
     app.resp_body = app.res[start..];
     app.responded = true;
+}
+
+// --- OTLP / Structured Trace Span Helpers (zero heap allocs) ---
+
+// Format a standard OTLP/HTTP JSON `resourceSpans` payload ready to POST to
+// an OpenTelemetry Collector `/v1/traces` endpoint (zero heap allocations).
+fn otel_otlp_span_json(out: u8[>..]&, service: const u8[:], span_name: const u8[:],
+                       trace_id: const u8[:], span_id: const u8[:], parent_id: const u8[:],
+                       status_code: i64, start_ns: i64, end_ns: i64) -> const u8[:] {
+    let start = out.len;
+    let s_ns = if start_ns >= 0 { start_ns } else { 0 };
+    let e_ns = if end_ns >= s_ns { end_ns } else { s_ns };
+    let otel_code: i64 = if status_code >= 500 { 2 } else { 1 };
+
+    out.append("{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":");
+    json::format_string(out, service);
+    out.append("}}]},\"scopeSpans\":[{\"scope\":{\"name\":\"honk\"},\"spans\":[{\"traceId\":");
+    json::format_string(out, trace_id);
+    out.append(",\"spanId\":");
+    json::format_string(out, span_id);
+    if parent_id.len > 0 {
+        out.append(",\"parentSpanId\":");
+        json::format_string(out, parent_id);
+    }
+    out.append(",\"name\":");
+    json::format_string(out, span_name);
+    out.append(",\"kind\":2,\"startTimeUnixNano\":\"");
+    format(out, s_ns);
+    out.append("\",\"endTimeUnixNano\":\"");
+    format(out, e_ns);
+    out.append("\",\"attributes\":[{\"key\":\"http.response.status_code\",\"value\":{\"intValue\":\"");
+    format(out, status_code);
+    out.append("\"}}],\"status\":{\"code\":");
+    json::format_int(out, otel_code);
+    out.append("}}]}]}]}");
+    return out[start..];
+}
+
+// Emit a single-write OTel-compatible NDJSON span via `honk_log_line`.
+// Call inside `app.after() { app.span_log("svc", "GET /route"); };`.
+inline fn span_log(app: Ctx&, service_name: const u8[:], route_name: const u8[:]) {
+    var line: u8[>..] = [];
+    var tid_buf: u8[>..] = [];
+    var sid_buf: u8[>..] = [];
+    var pid_buf: u8[>..] = [];
+    let tp, has_tp = app.header("traceparent");
+    if has_tp {
+        let ptid, ppid, _, ok = parse_traceparent(tp);
+        if ok {
+            tid_buf.append(ptid);
+            pid_buf.append(ppid);
+        }
+    }
+    if tid_buf.len == 0 {
+        tp_append_hex_rand(tid_buf, 16);
+    }
+    tp_append_hex_rand(sid_buf, 8);
+    let now_ns = honk_now_ns();
+    let dur_ns = if app.t0_ns > 0 && now_ns >= app.t0_ns { now_ns - app.t0_ns } else { 0 };
+    let unix_s = honk_unix_sec();
+    let end_unix_ns = unix_s * 1000000000;
+    let start_unix_ns = if end_unix_ns >= dur_ns { end_unix_ns - dur_ns } else { 0 };
+
+    line.push('{');
+    json::format_key(line, "ts"); json::format_int(line, unix_s);
+    line.push(',');
+    json::format_key(line, "service"); json::format_string(line, service_name);
+    line.push(',');
+    json::format_key(line, "name"); json::format_string(line, route_name);
+    line.push(',');
+    json::format_key(line, "trace_id"); json::format_string(line, tid_buf[..]);
+    line.push(',');
+    json::format_key(line, "span_id"); json::format_string(line, sid_buf[..]);
+    if pid_buf.len > 0 {
+        line.push(',');
+        json::format_key(line, "parent_span_id"); json::format_string(line, pid_buf[..]);
+    }
+    line.push(',');
+    json::format_key(line, "method"); json::format_string(line, app.method);
+    line.push(',');
+    json::format_key(line, "path"); json::format_string(line, app.path);
+    line.push(',');
+    json::format_key(line, "status"); json::format_int(line, app.status);
+    line.push(',');
+    json::format_key(line, "start_ns"); json::format_int(line, start_unix_ns);
+    line.push(',');
+    json::format_key(line, "end_ns"); json::format_int(line, end_unix_ns);
+    line.push(',');
+    json::format_key(line, "dur_ns"); json::format_int(line, dur_ns);
+    line.push(',');
+    json::format_key(line, "worker"); json::format_int(line, honk_worker_id());
+    line.append("}\n");
+    honk_log_line(line);
 }

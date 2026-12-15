@@ -465,6 +465,15 @@ def uses_tls(goose_file):
         return False
 
 
+def uses_crypto(goose_file):
+    try:
+        with open(goose_file) as f:
+            txt = f.read()
+            return "honk_jwks" in txt or "honk_crypto" in txt
+    except OSError:
+        return False
+
+
 def cc_env():
     """Compiler env: route C compiles through ccache when installed (same
     compiler/flags, just cached — zero effect on output binaries)."""
@@ -508,6 +517,8 @@ def build_app(goose_file, out_bin, asan=False):
     if uses_tls(goose_file):
         srcs.append(f"{shim}/honk_tls_shim.c")
         srcs.append(f"{shim}/honk_h2.c")
+    if uses_crypto(goose_file):
+        srcs.append(f"{shim}/honk_crypto_shim.c")
     # One TU per cc call: ccache cannot cache multi-file compiles, and the
     # shim objects are identical across every ASan target (cache hits).
     objdir = stem + ".asan.d"
@@ -758,6 +769,12 @@ def cmd_test(_args):
         build("test/test_redis.goose", "test/test_redis"),
         build("test/test_pg.goose", "test/test_pg"),
         build("test/test_http.goose", "test/test_http"),
+        build("test/test_metrics_multi.goose", "test/test_metrics_multi"),
+        build("test/test_jwks.goose", "test/test_jwks"),
+        build("test/app_grpc.goose", "test/app_grpc"),
+        build("test/test_nats.goose", "test/test_nats"),
+        build("examples/microservices/users_svc.goose", "examples/microservices/users_svc"),
+        build("examples/microservices/gateway.goose", "examples/microservices/gateway"),
         build("test/helpers_app.goose", "test/helpers_app"),
         build("test/app_dsl.goose", "test/app_dsl"),
         build("test/app_net.goose", "test/app_net"),
@@ -782,6 +799,16 @@ def cmd_test(_args):
          lambda: suite(["python3", "test/test_pg.py", "./test/test_pg", "Release"]))
     gate("outbound HTTP/1.1 suite (Release)",
          lambda: suite(["python3", "test/test_http.py", "./test/test_http", "Release"]))
+    gate("multi-worker observability suite (Release)",
+         lambda: suite(["python3", "test/test_metrics_multi.py", "./test/test_metrics_multi", "18510", "Release"]))
+    gate("JWKS / asymmetric JWT suite (Release)",
+         lambda: suite(["python3", "test/test_jwks.py", "./test/test_jwks", "18499", "Release"]))
+    gate("gRPC + h2c suite (Release)",
+         lambda: suite(["python3", "test/test_grpc.py", "./test/app_grpc", "18520", "Release"]))
+    gate("NATS suite (Release)",
+         lambda: suite(["python3", "test/test_nats.py", "./test/test_nats", "Release"]))
+    gate("microservices reference stack (Release)",
+         lambda: suite(["python3", "test/test_microservices.py", "./examples/microservices/gateway", "./examples/microservices/users_svc", "Release"]))
     gate("transport suite (Release)",
          lambda: suite(["python3", "test/test_transport.py", "./src/server_minimal"]))
     gate("framework suite (Release)",
@@ -803,6 +830,12 @@ def cmd_test(_args):
         build_asan("test/test_redis.goose", "test/test_redis_asan"),
         build_asan("test/test_pg.goose", "test/test_pg_asan"),
         build_asan("test/test_http.goose", "test/test_http_asan"),
+        build_asan("test/test_metrics_multi.goose", "test/test_metrics_multi_asan"),
+        build_asan("test/test_jwks.goose", "test/test_jwks_asan"),
+        build_asan("test/app_grpc.goose", "test/app_grpc_asan"),
+        build_asan("test/test_nats.goose", "test/test_nats_asan"),
+        build_asan("examples/microservices/users_svc.goose", "examples/microservices/users_svc_asan"),
+        build_asan("examples/microservices/gateway.goose", "examples/microservices/gateway_asan"),
         build_asan("test/helpers_app.goose", "test/helpers_app_asan"),
         build_asan("test/app_dsl.goose", "test/app_dsl_asan"),
         build_asan("test/app_net.goose", "test/app_net_asan"),
@@ -821,6 +854,16 @@ def cmd_test(_args):
          lambda: suite(["python3", "test/test_pg.py", "./test/test_pg_asan", "ASan"]))
     gate("outbound HTTP/1.1 suite (ASan+UBSan+LSan)",
          lambda: suite(["python3", "test/test_http.py", "./test/test_http_asan", "ASan"]))
+    gate("multi-worker observability suite (ASan+UBSan+LSan)",
+         lambda: suite(["python3", "test/test_metrics_multi.py", "./test/test_metrics_multi_asan", "18511", "ASan"]))
+    gate("JWKS / asymmetric JWT suite (ASan+UBSan+LSan)",
+         lambda: suite(["python3", "test/test_jwks.py", "./test/test_jwks_asan", "18500", "ASan"]))
+    gate("gRPC + h2c suite (ASan+UBSan+LSan)",
+         lambda: suite(["python3", "test/test_grpc.py", "./test/app_grpc_asan", "18521", "ASan"]))
+    gate("NATS suite (ASan+UBSan+LSan)",
+         lambda: suite(["python3", "test/test_nats.py", "./test/test_nats_asan", "ASan"]))
+    gate("microservices reference stack (ASan+UBSan+LSan)",
+         lambda: suite(["python3", "test/test_microservices.py", "./examples/microservices/gateway_asan", "./examples/microservices/users_svc_asan", "ASan"]))
     gate("framework suite (ASan+UBSan+LSan)",
          lambda: suite(["python3", "test/test_framework.py", "./src/server_asan", "18310", "ASan"]))
     gate("web-helper suite (ASan+UBSan+LSan)",
