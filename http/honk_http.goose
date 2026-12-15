@@ -353,6 +353,25 @@ fn has_chunked_token(val: const u8[:]) -> bool {
     return has_header_token(val, "chunked");
 }
 
+fn host_has_colon(h: const u8[:]) -> bool {
+    for i in h.len {
+        if h[i] == 0x3a { return true; }
+    }
+    return false;
+}
+
+fn target_has_scheme(t: const u8[:]) -> bool {
+    if t.len >= 7 && t[0] == 'h' && t[1] == 't' && t[2] == 't' && t[3] == 'p'
+    && t[4] == ':' && t[5] == '/' && t[6] == '/' {
+        return true;
+    }
+    if t.len >= 8 && t[0] == 'h' && t[1] == 't' && t[2] == 't' && t[3] == 'p'
+    && t[4] == 's' && t[5] == ':' && t[6] == '/' && t[7] == '/' {
+        return true;
+    }
+    return false;
+}
+
 fn build_wire_request(method: const u8[:], target: const u8[:], host_hdr: const u8[:],
                       req_body: const u8[:], ctype: const u8[:], extra_hdrs: const u8[:],
                       keep_alive: bool, req: u8[>..]&) {
@@ -360,7 +379,7 @@ fn build_wire_request(method: const u8[:], target: const u8[:], host_hdr: const 
     req.push(' ');
     if target.len == 0 {
         req.push('/');
-    } else if target[0] != '/' {
+    } else if target[0] != '/' && !target_has_scheme(target) {
         req.push('/');
         req.append(target);
     } else {
@@ -592,6 +611,62 @@ fn http_close_conn(fd: i32, tls: i64) {
     if fd >= 0 { hsock_close(fd); }
 }
 
+// Open a CONNECT tunnel through a plain HTTP proxy. Returns the raw fd.
+fn http_proxy_tunnel(proxy_host: const u8[:], proxy_port: i32,
+                     target_host: const u8[:], target_port: i32,
+                     timeout_ms: i32) -> i32, HttpResp, bool {
+    let fd = hsock_connect_tcp(proxy_host, proxy_port, timeout_ms);
+    if fd < 0 { return -1, resp_err("proxy connect failed"), false; }
+
+    var creq: u8[>..] = [];
+    creq.append("CONNECT ");
+    if host_has_colon(target_host) {
+        creq.push('[');
+        creq.append(target_host);
+        creq.push(']');
+    } else {
+        creq.append(target_host);
+    }
+    creq.push(':');
+    format(creq, target_port as! i64);
+    creq.append(" HTTP/1.1\r\nHost: ");
+    if host_has_colon(target_host) {
+        creq.push('[');
+        creq.append(target_host);
+        creq.push(']');
+    } else {
+        creq.append(target_host);
+    }
+    creq.push(':');
+    format(creq, target_port as! i64);
+    creq.append("\r\n\r\n");
+
+    if hsock_send_all(fd, creq[..], timeout_ms) < 0 {
+        hsock_close(fd);
+        return -1, resp_err("proxy CONNECT send failed"), false;
+    }
+
+    var head: u8[>..] = [];
+    while head.len < 512 {
+        let n = hsock_recv_some(fd, head, 1, timeout_ms);
+        if n <= 0 {
+            hsock_close(fd);
+            return -1, resp_err("proxy CONNECT failed"), false;
+        }
+        if head.len >= 4
+        && head[head.len - 4] == '\r' && head[head.len - 3] == '\n'
+        && head[head.len - 2] == '\r' && head[head.len - 1] == '\n' {
+            break;
+        }
+    }
+    // "HTTP/1.1 200 ...": byte 9 is the first status digit.
+    if head.len < 12 || head[9] != '2' {
+        hsock_close(fd);
+        return -1, resp_err("proxy CONNECT rejected"), false;
+    }
+    return fd, resp_empty(), true;
+}
+
 fn resolve_redirect(loc: const u8[:], pu: ParsedUrl&, host: const u8[:], host_hdr: const u8[:],
                     next_url: u8[>..]&) -> bool, const u8[:], bool {
     if loc[0] == '/' {
@@ -634,7 +709,8 @@ fn http_trace_hdr(traceparent: const u8[:], req_id: const u8[:], out: u8[>..]&) 
 fn http_request(method: const u8[:], url: const u8[:], req_body: const u8[:], ctype: const u8[:],
                 out: u8[>..]&, extra_hdrs: const u8[:] = "", timeout_ms: i32 = 5000,
                 max_redirects: i64 = 5, ca_file: const u8[:] = "",
-                client_cert: const u8[:] = "", client_key: const u8[:] = "") -> HttpResp, bool {
+                client_cert: const u8[:] = "", client_key: const u8[:] = "",
+                proxy_url: const u8[:] = "") -> HttpResp, bool {
     if method.len == 0 || has_ctl_or_crlf(method) { return resp_err("invalid method"), false; }
     if has_ctl_or_crlf(ctype) { return resp_err("invalid content-type"), false; }
     if has_ctl_or_crlf(ca_file) { return resp_err("invalid ca_file"), false; }
@@ -642,6 +718,11 @@ fn http_request(method: const u8[:], url: const u8[:], req_body: const u8[:], ct
         return resp_err("invalid client cert/key path"), false;
     }
     if !validate_extra_hdrs(extra_hdrs) { return resp_err("invalid extra headers"), false; }
+    let ppu, pperr, ppok = parse_http_url(proxy_url);
+    let use_proxy = proxy_url.len > 0;
+    if use_proxy && (!ppok || ppu.is_tls) {
+        return resp_err("invalid proxy url (http:// only)"), false;
+    }
 
     var cur_url: u8[>..] = [];
     cur_url.append(url);
@@ -667,14 +748,44 @@ fn http_request(method: const u8[:], url: const u8[:], req_body: const u8[:], ct
         var host_hdr: u8[>..] = [];
         build_host_hdr(pu, host, host_hdr);
 
-        let fd, tls, derr, dok = http_dial(
-            pu.is_tls, host, pu.port, ca_file, cur_cert[..], cur_key[..], timeout_ms,
-        );
-        if !dok { return derr, false; }
+        var fd: i32 = -1;
+        var tls: i64 = 0;
+        if use_proxy {
+            let phost = proxy_url[ppu.host_off .. ppu.host_off + ppu.host_len];
+            if pu.is_tls {
+                let pfd, pderr, pdok = http_proxy_tunnel(
+                    phost, ppu.port, host, pu.port, timeout_ms,
+                );
+                if !pdok { return pderr, false; }
+                tls = hsock_tls_upgrade(pfd, host, ca_file, 1, timeout_ms);
+                if tls == 0 {
+                    let te = hsock_tls_err();
+                    hsock_close(pfd);
+                    if te == 1 { return resp_err("tls unavailable (libssl.so.3 not found)"), false; }
+                    if te == 2 { return resp_err("tls ca load failed"), false; }
+                    if te == 4 { return resp_err("tls certificate verification failed"), false; }
+                    if te == 5 { return resp_err("tls client cert/key load failed"), false; }
+                    return resp_err("tls handshake failed"), false;
+                }
+                fd = pfd;
+            } else {
+                fd = hsock_connect_tcp(phost, ppu.port, timeout_ms);
+                if fd < 0 { return resp_err("proxy connect failed"), false; }
+            }
+        } else {
+            let dfd, dtls, derr, dok = http_dial(
+                pu.is_tls, host, pu.port, ca_file, cur_cert[..], cur_key[..], timeout_ms,
+            );
+            if !dok { return derr, false; }
+            fd = dfd;
+            tls = dtls;
+        }
 
+        // Plain HTTP through a proxy uses absolute-form request targets.
+        let wire_target = if use_proxy && !pu.is_tls { cur_url[..] } else { target };
         let body_to_send = if send_body { req_body } else { "" };
         let resp, rok = http_exchange_fd(
-            fd, tls, cur_method[..], target, host_hdr[..],
+            fd, tls, cur_method[..], wire_target, host_hdr[..],
             body_to_send, cur_ctype[..], cur_hdrs[..], out, timeout_ms,
         );
         http_close_conn(fd, tls);

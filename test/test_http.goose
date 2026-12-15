@@ -27,7 +27,7 @@ fn build_tls_url(host: const u8[:], port: const u8[:], path: const u8[:], out: u
 
 fn main() {
     let a = args();
-    assert(a.len >= 14);
+    assert(a.len >= 15);
     let p1 = a[1];
     let p2 = a[2];
     let unix_path = a[3];
@@ -41,6 +41,7 @@ fn main() {
     let ckey = a[11];
     let bcert = a[12];
     let bkey = a[13];
+    let pproxy = a[14];
 
     var ubuf: u8[>..] = [];
     var out: u8[>..] = [];
@@ -286,6 +287,35 @@ fn main() {
     let rtr, oktr = honk_http::http_get(build_url(p1, "/trace-echo", ubuf), out, th);
     assert(oktr && rtr.body(out[..]) ==
         "tp=00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01|rid=rid-abc");
+
+    // 16. Forward proxy: absolute-form HTTP and CONNECT tunnel for HTTPS.
+    var pbuf: u8[>..] = [];
+    let proxy_url = build_url(pproxy, "/", pbuf);
+    let rpx1, okpx1 = honk_http::http_request(
+        "GET", build_url(p1, "/hello?x=proxy", ubuf), "", "", out, "", 5000, 5,
+        "", "", "", proxy_url,
+    );
+    assert(okpx1 && rpx1.status == 200 && rpx1.body(out[..]) == "hello x=proxy");
+
+    let rpx2, okpx2 = honk_http::http_request(
+        "GET", build_tls_url("127.0.0.1", ptls, "/hello?x=pxy", ubuf), "", "", out, "", 5000, 5,
+        ca_good, "", "", proxy_url,
+    );
+    assert(okpx2 && rpx2.status == 200 && rpx2.body(out[..]) == "hello x=pxy");
+
+    // Only plain http:// proxies are supported; https:// is rejected.
+    let rpx3, okpx3 = honk_http::http_request(
+        "GET", build_url(p1, "/hello", ubuf), "", "", out, "", 5000, 5,
+        "", "", "", "https://127.0.0.1:1",
+    );
+    assert(!okpx3);
+
+    // Unreachable proxy fails cleanly instead of hanging.
+    let rpx4, okpx4 = honk_http::http_request(
+        "GET", build_url(p1, "/hello", ubuf), "", "", out, "", 1000, 5,
+        "", "", "", "http://127.0.0.1:1",
+    );
+    assert(!okpx4);
 
     print("ALL OUTBOUND HTTP/1.1 + HTTPS CLIENT TESTS PASSED");
 }

@@ -2,14 +2,17 @@
 """End-to-end outbound HTTP/1.1 + HTTPS client test harness (TCP, TLS 1.2/1.3, chunked, redirects, Unix)."""
 
 import os
+import select
 import shutil
 import socket
+import socketserver
 import ssl
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 
 
 def gen_self_signed(tmp_dir, prefix, cn, san):
@@ -313,6 +316,66 @@ def make_listen_tcp():
     return s, s.getsockname()[1]
 
 
+class ProxyServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+class ProxyHandler(socketserver.BaseRequestHandler):
+    """Minimal forward proxy: absolute-form HTTP + CONNECT tunneling."""
+
+    def handle(self):
+        sock = self.request
+        data = b""
+        while b"\r\n\r\n" not in data:
+            chunk = sock.recv(4096)
+            if not chunk:
+                return
+            data += chunk
+        head, rest = data.split(b"\r\n\r\n", 1)
+        lines = head.split(b"\r\n")
+        try:
+            method, target, _ver = lines[0].split(b" ", 2)
+        except ValueError:
+            return
+        upstream = None
+        try:
+            if method == b"CONNECT":
+                host, _, port = target.decode().rpartition(":")
+                upstream = socket.create_connection((host.strip("[]"), int(port)), timeout=5)
+                sock.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            else:
+                u = urllib.parse.urlsplit(target.decode())
+                upstream = socket.create_connection((u.hostname, u.port or 80), timeout=5)
+                path = u.path or "/"
+                if u.query:
+                    path += "?" + u.query
+                rebuilt = f"{method.decode()} {path} HTTP/1.1\r\n".encode()
+                for line in lines[1:]:
+                    rebuilt += line + b"\r\n"
+                rebuilt += b"\r\n"
+                upstream.sendall(rebuilt + rest)
+            self._pump(sock, upstream)
+        finally:
+            if upstream is not None:
+                upstream.close()
+
+    @staticmethod
+    def _pump(a, b):
+        while True:
+            r, _, _ = select.select([a, b], [], [], 10)
+            if not r:
+                return
+            for s in r:
+                d = s.recv(65536)
+                if not d:
+                    return
+                try:
+                    (b if s is a else a).sendall(d)
+                except OSError:
+                    return
+
+
 def main():
     binary = sys.argv[1] if len(sys.argv) > 1 else "./test/test_http"
     label = sys.argv[2] if len(sys.argv) > 2 else "Release"
@@ -345,6 +408,9 @@ def main():
     s_tls_wrong, tls_wrong_port = make_listen_tcp()
     s_ka, ka_port = make_listen_tcp()
     s_mtls, mtls_port = make_listen_tcp()
+    proxy = ProxyServer(("127.0.0.1", 0), ProxyHandler)
+    proxy_port = proxy.server_address[1]
+    threading.Thread(target=proxy.serve_forever, daemon=True).start()
 
     unix_path = os.path.join(tmp_dir, "http.sock")
     su = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -370,7 +436,7 @@ def main():
              str(tls_port), str(tls_wrong_port), ca_good, ca_wrong,
              str(ka_port), str(mtls_port),
              client_good_cert, client_good_key,
-             client_bad_cert, client_bad_key],
+             client_bad_cert, client_bad_key, str(proxy_port)],
             capture_output=True, text=True, timeout=30,
         )
         if r.returncode != 0:
