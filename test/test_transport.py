@@ -205,6 +205,20 @@ def test_04_partial_send_eagain_and_epollout_resume(port: int):
     print(f"  [PASS] test_04_partial_send_eagain_and_epollout_resume (tx_queued={st_after['tx_queued'] - st_before['tx_queued']})")
 
 
+def test_10_runtime_body_limit(port: int):
+    # $HONK_MAX_BODY_SIZE=2 MiB + $HONK_MAX_PENDING_TX=4 MiB override the 1 MiB defaults.
+    body_2mb = b"B" * 2097152
+    with socket.create_connection(("127.0.0.1", port), timeout=10.0) as s:
+        s.sendall(b"POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2097152\r\n\r\n" + body_2mb)
+        [(hdr200, echoed)] = read_n_responses(s, 1)
+        assert hdr200.startswith(b"HTTP/1.1 200 OK"), hdr200
+        assert len(echoed) == 2097152 and echoed == body_2mb
+    # One byte past the configured cap -> 413
+    req413 = b"POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2097153\r\n\r\nhello"
+    resp413 = raw_request(port, req413)
+    assert resp413.startswith(b"HTTP/1.1 413 Payload Too Large"), resp413
+    print("  [PASS] test_10_runtime_body_limit")
+
 def test_05_max_header_431_and_max_body_413(port: int):
     # 1. Single-recv header > 8192 bytes -> 431
     big_hdr = b"GET / HTTP/1.1\r\nHost: localhost\r\nX-Oversize: " + (b"H" * 8300) + b"\r\n\r\n"
@@ -462,6 +476,37 @@ def run_suite(server_bin: str, base_port: int, label: str):
             print(f"STDERR from {label} normal server (rc={proc_norm.returncode}):\n{stderr_norm}")
             raise AssertionError(f"Sanitizer or runtime error (rc={proc_norm.returncode}): {stderr_norm}")
 
+    # 1b. Runtime-limit server instance ($HONK_MAX_BODY_SIZE / $HONK_MAX_PENDING_TX) for test 10
+    port_lim = base_port + 2
+    env_lim = dict(os.environ)
+    env_lim["HONK_MAX_BODY_SIZE"] = "2097152"
+    env_lim["HONK_MAX_PENDING_TX"] = "4194304"
+    proc_lim = subprocess.Popen(
+        [server_bin, str(port_lim), "30000", "10000", "1"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env_lim,
+    )
+    try:
+        line = proc_lim.stdout.readline()
+        assert "listening on port" in line, f"Server failed to start: {line} / {proc_lim.stderr.read()}"
+        wait_for_port(port_lim)
+        test_10_runtime_body_limit(port_lim)
+    finally:
+        try:
+            raw_request(port_lim, b"POST /__shutdown HTTP/1.1\r\nHost: localhost\r\n\r\n", recv_timeout=1.0)
+        except Exception:
+            proc_lim.terminate()
+        try:
+            _, stderr_lim = proc_lim.communicate(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            proc_lim.kill()
+            _, stderr_lim = proc_lim.communicate()
+        if stderr_lim.strip() or proc_lim.returncode != 0:
+            print(f"STDERR from {label} limit server (rc={proc_lim.returncode}):\n{stderr_lim}")
+            raise AssertionError(f"Sanitizer or runtime error (rc={proc_lim.returncode}): {stderr_lim}")
+
     # 2. Fast-timeout server instance (idle_timeout_ms=400, header_timeout_ms=500) for timeout & slowloris tests 7..8
     port_fast = base_port + 1
     proc_fast = subprocess.Popen(
@@ -490,7 +535,7 @@ def run_suite(server_bin: str, base_port: int, label: str):
             print(f"STDERR from {label} fast server (rc={proc_fast.returncode}):\n{stderr_fast}")
             raise AssertionError(f"Sanitizer or runtime error (rc={proc_fast.returncode}): {stderr_fast}")
 
-    print(f"=== ALL 9 CORRECTNESS TESTS PASSED [{label}] ===\n")
+    print(f"=== ALL 10 CORRECTNESS TESTS PASSED [{label}] ===\n")
 
 
 if __name__ == "__main__":

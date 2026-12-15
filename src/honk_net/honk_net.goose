@@ -15,6 +15,10 @@ struct RawReq {
 }
 
 extern fn honk_set_timeouts(idle_timeout_ms: i32, header_timeout_ms: i32);
+extern fn honk_set_max_body_size(n: i64);
+extern fn honk_set_max_pending_tx(n: i64);
+extern fn honk_get_max_body_size() -> i64;
+extern fn honk_get_max_pending_tx() -> i64;
 extern fn honk_worker_init(port: i32) -> i32;
 extern fn honk_worker_shutdown();
 extern fn honk_set_bind(spec: const u8[:]);
@@ -71,6 +75,26 @@ extern fn honk_shm_workers_count() -> i64;
 extern fn honk_shm_metrics_reset();
 extern fn honk_is_draining() -> i32;
 extern fn honk_set_drain_ms(ms: i32);
+
+// Raise/lower the per-request body cap (default 1 MiB, max 64 MiB).
+// Multi-worker apps should set $HONK_MAX_BODY_SIZE before honk::listen instead.
+inline fn set_max_body_size(n: i64) {
+    honk_set_max_body_size(n);
+}
+
+// Raise/lower the pending-response cap (default 1 MiB, max 64 MiB).
+inline fn set_max_pending_tx(n: i64) {
+    honk_set_max_pending_tx(n);
+}
+
+// Current runtime limits (after env/API overrides).
+inline fn max_body_size() -> i64 {
+    return honk_get_max_body_size();
+}
+
+inline fn max_pending_tx() -> i64 {
+    return honk_get_max_pending_tx();
+}
 
 inline fn write_response(out: u8[>..]&, status: i64, status_text: const u8[:],
                          content_type: const u8[:], body: const u8[:],

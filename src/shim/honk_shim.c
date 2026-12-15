@@ -61,8 +61,25 @@ int32_t honk_should_stop(void);
 #define HONK_MAX_HEADER_SIZE    8192
 #define HONK_MAX_BODY_SIZE      1048576
 #define HONK_MAX_CHUNK_OVERHEAD 16384
-#define HONK_MAX_PARTIAL_RX     (HONK_MAX_HEADER_SIZE + HONK_MAX_BODY_SIZE + HONK_MAX_CHUNK_OVERHEAD)
 #define HONK_MAX_PENDING_TX     1048576
+#define HONK_MAX_BODY_CEIL      (64 * 1024 * 1024)
+#define HONK_MAX_PENDING_CEIL   (64 * 1024 * 1024)
+
+/* Runtime-tunable per-connection limits ($HONK_MAX_BODY_SIZE / $HONK_MAX_PENDING_TX,
+ * or honk::set_max_body_size()/set_max_pending_tx()). Defaults keep the historical
+ * 1 MiB caps; buffers are realloc'd on demand up to the configured value. */
+static _Atomic int64_t g_max_body_size = HONK_MAX_BODY_SIZE;
+static _Atomic int64_t g_max_pending_tx = HONK_MAX_PENDING_TX;
+
+static int64_t max_body_size(void) {
+    return atomic_load_explicit(&g_max_body_size, memory_order_relaxed);
+}
+static int64_t max_pending_tx(void) {
+    return atomic_load_explicit(&g_max_pending_tx, memory_order_relaxed);
+}
+static int64_t max_partial_rx(void) {
+    return HONK_MAX_HEADER_SIZE + max_body_size() + HONK_MAX_CHUNK_OVERHEAD;
+}
 #define HONK_WS_MAX_MSG         1048576
 
 #pragma pack(push, 1)
@@ -758,6 +775,27 @@ void honk_set_timeouts(int32_t idle_timeout_ms, int32_t header_timeout_ms) {
     tls_header_timeout_ms = header_timeout_ms;
 }
 
+/* Raise/lower the default 1 MiB per-request caps (clamped to 1 KiB..64 MiB). */
+void honk_set_max_body_size(int64_t n) {
+    if (n < 1024) n = 1024;
+    if (n > HONK_MAX_BODY_CEIL) n = HONK_MAX_BODY_CEIL;
+    atomic_store_explicit(&g_max_body_size, n, memory_order_relaxed);
+}
+
+void honk_set_max_pending_tx(int64_t n) {
+    if (n < 4096) n = 4096;
+    if (n > HONK_MAX_PENDING_CEIL) n = HONK_MAX_PENDING_CEIL;
+    atomic_store_explicit(&g_max_pending_tx, n, memory_order_relaxed);
+}
+
+int64_t honk_get_max_body_size(void) {
+    return max_body_size();
+}
+
+int64_t honk_get_max_pending_tx(void) {
+    return max_pending_tx();
+}
+
 static const char *honk_resolve_bind(void) {
     if (g_bind_spec[0] != '\0') return g_bind_spec;
     const char *env = getenv("HONK_BIND");
@@ -883,6 +921,11 @@ static int make_tcp_listener(const char *spec, int port) {
 int32_t honk_worker_init(int32_t port) {
     install_signal_handlers();
     tls_should_stop = 0;
+    /* Multi-worker apps configure limits through the environment (each fork inherits it). */
+    const char *mb_env = getenv("HONK_MAX_BODY_SIZE");
+    if (mb_env && mb_env[0]) honk_set_max_body_size(strtoll(mb_env, NULL, 10));
+    const char *mt_env = getenv("HONK_MAX_PENDING_TX");
+    if (mt_env && mt_env[0]) honk_set_max_pending_tx(strtoll(mt_env, NULL, 10));
     honk_shm_t *shm = honk_shm_ensure();
     if (!tls_conns) {
         /* calloc zeroes all slots lazily without faulting untouched pages */
@@ -1231,7 +1274,7 @@ int32_t honk_conn_read(int32_t fd, gs_rref rx_buf) {
             /* Fast path: for plain TCP, n < HONK_RECV_CHUNK means socket drained;
              * under TLS, keep draining until WANT_READ so buffered records flush. */
             if ((!tls_io_hooks && n < HONK_RECV_CHUNK) ||
-                honk_rref_len(rx_buf) >= (HONK_MAX_PARTIAL_RX + HONK_RECV_CHUNK)) {
+                honk_rref_len(rx_buf) >= (max_partial_rx() + HONK_RECV_CHUNK)) {
                 break;
             }
             continue;
@@ -1353,7 +1396,7 @@ void honk_ws_finish(int32_t fd, gs_rref rx_buf, int32_t consumed) {
     honk_conn_t *c = &tls_conns[fd];
     int64_t rem = total_len - (int64_t)consumed;
     if (rem > 0) {
-        if (rem > HONK_MAX_PARTIAL_RX) {
+        if (rem > max_partial_rx()) {
             honk_rref_reset(rx_buf);
             close_conn_fd(fd);
             return;
@@ -1361,7 +1404,7 @@ void honk_ws_finish(int32_t fd, gs_rref rx_buf, int32_t consumed) {
         if ((size_t)rem > c->partial_rx_cap) {
             size_t new_cap = c->partial_rx_cap ? c->partial_rx_cap : 1024;
             while (new_cap < (size_t)rem) new_cap *= 2;
-            if (new_cap > HONK_MAX_PARTIAL_RX) new_cap = HONK_MAX_PARTIAL_RX;
+            if (new_cap > (size_t)max_partial_rx()) new_cap = (size_t)max_partial_rx();
             uint8_t *nb = (uint8_t *)realloc(c->partial_rx, new_cap);
             if (!nb) {
                 honk_rref_reset(rx_buf);
@@ -1508,8 +1551,8 @@ static int decode_chunked_body(uint8_t *base, size_t avail,
             chunk_sz = (chunk_sz << 4) | (uint64_t)hv;
             hex_digits++;
             pos++;
-            if (chunk_sz > HONK_MAX_BODY_SIZE ||
-                decoded_total + (size_t)chunk_sz > HONK_MAX_BODY_SIZE) {
+            if ((int64_t)chunk_sz > max_body_size() ||
+                decoded_total + (size_t)chunk_sz > (size_t)max_body_size()) {
                 return -413;
             }
         }
@@ -1671,7 +1714,7 @@ int32_t honk_parse_req(sl_u8_shim buf, RawReq_g *out) {
             }
             has_content_len = 1;
             content_len = parsed_cl;
-            if (content_len > HONK_MAX_BODY_SIZE) {
+            if (content_len > max_body_size()) {
                 return -413;
             }
         } else if (headers[h].name_len == 10 &&
@@ -1730,7 +1773,7 @@ int32_t honk_parse_req(sl_u8_shim buf, RawReq_g *out) {
 static int queue_pending_tx(honk_conn_t *c, const uint8_t *bytes, size_t len) {
     if (len == 0) return 0;
     size_t unread = c->pending_tx_len - c->pending_tx_off;
-    if (unread + len > HONK_MAX_PENDING_TX) {
+    if (unread + len > (size_t)max_pending_tx()) {
         /* Peer is not reading responses and exceeded pending-tx cap */
         close_conn_fd(c->fd);
         return -1;
@@ -1750,7 +1793,7 @@ static int queue_pending_tx(honk_conn_t *c, const uint8_t *bytes, size_t len) {
     if (needed > c->pending_tx_cap) {
         size_t new_cap = c->pending_tx_cap ? c->pending_tx_cap : 4096;
         while (new_cap < needed) new_cap *= 2;
-        if (new_cap > HONK_MAX_PENDING_TX) new_cap = HONK_MAX_PENDING_TX;
+        if (new_cap > (size_t)max_pending_tx()) new_cap = (size_t)max_pending_tx();
         uint8_t *nb = (uint8_t *)realloc(c->pending_tx, new_cap);
         if (!nb) {
             close_conn_fd(c->fd);
@@ -1977,7 +2020,7 @@ void honk_conn_finish(int32_t fd, gs_rref rx_buf, int32_t consumed, int32_t clos
 
     int64_t rem = total_len - (int64_t)consumed;
     if (rem > 0) {
-        if (rem > HONK_MAX_PARTIAL_RX) {
+        if (rem > max_partial_rx()) {
             honk_rref_reset(rx_buf);
             close_conn_fd(fd);
             return;
@@ -1985,7 +2028,7 @@ void honk_conn_finish(int32_t fd, gs_rref rx_buf, int32_t consumed, int32_t clos
         if ((size_t)rem > c->partial_rx_cap) {
             size_t new_cap = c->partial_rx_cap ? c->partial_rx_cap : 1024;
             while (new_cap < (size_t)rem) new_cap *= 2;
-            if (new_cap > HONK_MAX_PARTIAL_RX) new_cap = HONK_MAX_PARTIAL_RX;
+            if (new_cap > (size_t)max_partial_rx()) new_cap = (size_t)max_partial_rx();
             uint8_t *nb = (uint8_t *)realloc(c->partial_rx, new_cap);
             if (!nb) {
                 honk_rref_reset(rx_buf);
