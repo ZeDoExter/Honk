@@ -708,5 +708,13 @@ fn main() {
     }
     honk_rate_reset();
 
+    // 11. Cooperative request deadline (armed by app_run from $HONK_REQUEST_TIMEOUT_MS)
+    honk::deadline(1000);
+    let rem = honk::remaining_ms(5000);
+    assert(rem > 0 && rem <= 1000);
+    assert(!honk::deadline_exceeded());
+    honk::deadline(0);
+    assert(honk::remaining_ms(5000) == 5000);
+
     print("ALL IN-MEMORY UNIT + AUTH + EMBED + RATE-LIMIT + STREAM + FORM + WS + OPENAPI + V0.8.0 HARDENING TESTS PASSED");
 }

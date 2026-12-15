@@ -171,11 +171,27 @@ inline fn emit_server_timing(ctx: Ctx&) {
     ctx.t0_ns = 0;
 }
 
+// Arm/read the cooperative per-request deadline (0 ms clears it). Outbound
+// helpers should pass `remaining_ms(fallback)` as their timeout.
+inline fn deadline(ms: i32) {
+    honk_deadline_set(ms);
+}
+
+inline fn remaining_ms(fallback: i32) -> i64 {
+    return honk_deadline_remaining(fallback);
+}
+
+inline fn deadline_exceeded() -> bool {
+    return honk_deadline_exceeded() != 0;
+}
+
 // One request through the App DSL: runs F, resolves 405/404, emits Server-Timing.
 inline fn app_run<F>(ctx: Ctx&) {
+    honk_deadline_begin();
     F(ctx);
     resolve_unhandled(ctx);
     emit_server_timing(ctx);
+    honk_deadline_end();
 }
 
 // Per-request App scope over a turn: use inside multi-worker `thread_fn`s.

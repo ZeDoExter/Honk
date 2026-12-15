@@ -540,6 +540,42 @@ int64_t honk_now_ns(void) {
     return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
 }
 
+/* Per-request deadline (cooperative): the App DSL arms it around each request
+ * from $HONK_REQUEST_TIMEOUT_MS, or the app calls honk::deadline(ms) itself.
+ * Outbound helpers clamp their timeout with honk::remaining_ms(). It cannot
+ * preempt a blocking call, but it stops a handler from starting more work. */
+static __thread int64_t t_deadline_ms = 0;
+static __thread int32_t t_request_timeout_ms = -1;
+
+void honk_set_request_timeout_ms(int32_t ms) {
+    t_request_timeout_ms = ms;
+}
+
+void honk_deadline_begin(void) {
+    if (t_request_timeout_ms > 0) {
+        t_deadline_ms = honk_now_ns() / 1000000 + t_request_timeout_ms;
+    }
+}
+
+void honk_deadline_end(void) {
+    t_deadline_ms = 0;
+}
+
+void honk_deadline_set(int32_t ms) {
+    t_deadline_ms = ms > 0 ? honk_now_ns() / 1000000 + ms : 0;
+}
+
+int64_t honk_deadline_remaining(int32_t fallback) {
+    if (t_deadline_ms <= 0) return fallback;
+    int64_t left = t_deadline_ms - honk_now_ns() / 1000000;
+    if (left <= 0) return 0;
+    return left < (int64_t)fallback ? left : (int64_t)fallback;
+}
+
+int32_t honk_deadline_exceeded(void) {
+    return t_deadline_ms > 0 && honk_now_ns() / 1000000 >= t_deadline_ms;
+}
+
 int64_t honk_unix_sec(void) {
     return (int64_t)time(NULL);
 }
@@ -926,6 +962,8 @@ int32_t honk_worker_init(int32_t port) {
     if (mb_env && mb_env[0]) honk_set_max_body_size(strtoll(mb_env, NULL, 10));
     const char *mt_env = getenv("HONK_MAX_PENDING_TX");
     if (mt_env && mt_env[0]) honk_set_max_pending_tx(strtoll(mt_env, NULL, 10));
+    const char *rt_env = getenv("HONK_REQUEST_TIMEOUT_MS");
+    if (rt_env && rt_env[0]) honk_set_request_timeout_ms((int32_t)strtol(rt_env, NULL, 10));
     honk_shm_t *shm = honk_shm_ensure();
     if (!tls_conns) {
         /* calloc zeroes all slots lazily without faulting untouched pages */

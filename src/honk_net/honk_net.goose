@@ -39,6 +39,11 @@ extern fn honk_fork_env() -> i32;
 extern fn honk_fork_join();
 extern fn honk_now_ns() -> i64;
 extern fn honk_unix_sec() -> i64;
+extern fn honk_deadline_begin();
+extern fn honk_deadline_end();
+extern fn honk_deadline_set(ms: i32);
+extern fn honk_deadline_remaining(fallback: i32) -> i64;
+extern fn honk_deadline_exceeded() -> i32;
 extern fn honk_log_line(data: const u8[:]);
 extern fn honk_conn_ip(fd: i32, out: u8[>..]&) -> i64;
 extern fn honk_rate_allow(key_hash: i64, max_reqs: i32, window_ms: i32) -> i32;
@@ -75,6 +80,7 @@ extern fn honk_shm_workers_count() -> i64;
 extern fn honk_shm_metrics_reset();
 extern fn honk_is_draining() -> i32;
 extern fn honk_set_drain_ms(ms: i32);
+
 
 // Raise/lower the per-request body cap (default 1 MiB, max 64 MiB).
 // Multi-worker apps should set $HONK_MAX_BODY_SIZE before honk::listen instead.
