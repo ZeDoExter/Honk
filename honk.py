@@ -772,6 +772,7 @@ def cmd_test(_args):
         build("test/test_jwks.goose", "test/test_jwks"),
         build("test/app_grpc.goose", "test/app_grpc"),
         build("test/test_nats.goose", "test/test_nats"),
+        build("test/test_otlp.goose", "test/test_otlp"),
         build("examples/microservices/users_svc.goose", "examples/microservices/users_svc"),
         build("examples/microservices/gateway.goose", "examples/microservices/gateway"),
         build("test/helpers_app.goose", "test/helpers_app"),
@@ -806,6 +807,8 @@ def cmd_test(_args):
          lambda: suite(["python3", "test/test_grpc.py", "./test/app_grpc", "18520", "Release"]))
     gate("NATS suite (Release)",
          lambda: suite(["python3", "test/test_nats.py", "./test/test_nats", "Release"]))
+    gate("OTLP exporter suite (Release)",
+         lambda: suite(["python3", "test/test_otlp.py", "./test/test_otlp", "Release"]))
     gate("microservices reference stack (Release)",
          lambda: suite(["python3", "test/test_microservices.py", "./examples/microservices/gateway", "./examples/microservices/users_svc", "Release"]))
     gate("transport suite (Release)",
@@ -833,6 +836,7 @@ def cmd_test(_args):
         build_asan("test/test_jwks.goose", "test/test_jwks_asan"),
         build_asan("test/app_grpc.goose", "test/app_grpc_asan"),
         build_asan("test/test_nats.goose", "test/test_nats_asan"),
+        build_asan("test/test_otlp.goose", "test/test_otlp_asan"),
         build_asan("examples/microservices/users_svc.goose", "examples/microservices/users_svc_asan"),
         build_asan("examples/microservices/gateway.goose", "examples/microservices/gateway_asan"),
         build_asan("test/helpers_app.goose", "test/helpers_app_asan"),
@@ -861,6 +865,8 @@ def cmd_test(_args):
          lambda: suite(["python3", "test/test_grpc.py", "./test/app_grpc_asan", "18521", "ASan"]))
     gate("NATS suite (ASan+UBSan+LSan)",
          lambda: suite(["python3", "test/test_nats.py", "./test/test_nats_asan", "ASan"]))
+    gate("OTLP exporter suite (ASan+UBSan+LSan)",
+         lambda: suite(["python3", "test/test_otlp.py", "./test/test_otlp_asan", "ASan"]))
     gate("microservices reference stack (ASan+UBSan+LSan)",
          lambda: suite(["python3", "test/test_microservices.py", "./examples/microservices/gateway_asan", "./examples/microservices/users_svc_asan", "ASan"]))
     gate("framework suite (ASan+UBSan+LSan)",
