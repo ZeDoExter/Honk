@@ -1248,3 +1248,51 @@ fn redis_pool_rate_allow(p: RedisPool&, key: const u8[:], max_reqs: i64, window_
     redis_pool_release(p, i);
     return v;
 }
+
+// --- Shared sessions & token revocation (Redis-backed, visible to every worker) ---
+//
+// With a pool, pin a slot and reuse the same helpers:
+//   let i = redis_pool_checkout(pool);
+//   session_save(pool.conns[i], key, data, 3600);
+//   redis_pool_release(pool, i);
+
+// Store session data under `key` with a TTL in seconds.
+fn session_save(r: Redis&, key: const u8[:], data: const u8[:], ttl_sec: i64) -> bool {
+    return set(r, key, data, ttl_sec);
+}
+
+// Load a session into `out` (false when missing or expired).
+fn session_load(r: Redis&, key: const u8[:], out: u8[>..]&) -> bool {
+    let v, ok = get(r, key, out);
+    return ok && v.len > 0;
+}
+
+// Refresh a session's TTL on access (sliding expiry).
+fn session_touch(r: Redis&, key: const u8[:], ttl_sec: i64) -> bool {
+    return expire(r, key, ttl_sec);
+}
+
+// Delete a session (logout) or any revocation marker.
+fn session_revoke(r: Redis&, key: const u8[:]) -> bool {
+    let n, ok = del(r, key);
+    return ok && n > 0;
+}
+
+fn session_exists(r: Redis&, key: const u8[:]) -> bool {
+    return exists(r, key);
+}
+
+// Revoke a JWT by `jti` until its natural expiry (keep `ttl_sec` >= token exp).
+fn jwt_revoke(r: Redis&, jti: const u8[:], ttl_sec: i64) -> bool {
+    var key: u8[>..] = [];
+    key.append("jwt:revoked:");
+    key.append(jti);
+    return set(r, key[..], "1", ttl_sec);
+}
+
+fn jwt_revoked(r: Redis&, jti: const u8[:]) -> bool {
+    var key: u8[>..] = [];
+    key.append("jwt:revoked:");
+    key.append(jti);
+    return exists(r, key[..]);
+}

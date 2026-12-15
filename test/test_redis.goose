@@ -286,6 +286,20 @@ fn main() {
     honk_redis::redis_pool_release(rpool, pslot);
     honk_redis::redis_pool_close(rpool);
 
+    // Shared session + JWT revocation state (same helpers work on pool.conns[i])
+    assert(honk_redis::session_save(rs, "sess:abc", "user=ada", 60));
+    var sval: u8[>..] = [];
+    assert(honk_redis::session_load(rs, "sess:abc", sval) && sval == "user=ada");
+    assert(honk_redis::session_touch(rs, "sess:abc", 120));
+    let sttl, sttl_ok = rs.ttl("sess:abc");
+    assert(sttl_ok && sttl > 60);
+    assert(honk_redis::session_exists(rs, "sess:abc"));
+    assert(honk_redis::session_revoke(rs, "sess:abc"));
+    assert(!honk_redis::session_load(rs, "sess:abc", sval));
+    assert(honk_redis::jwt_revoke(rs, "jti-1", 60));
+    assert(honk_redis::jwt_revoked(rs, "jti-1"));
+    assert(!honk_redis::jwt_revoked(rs, "jti-unknown"));
+
     rs.redis_close();
 
     print("ALL REDIS RESP2 + TLS + STREAMS + LOCKS TESTS PASSED");
