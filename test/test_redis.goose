@@ -262,6 +262,30 @@ fn main() {
     assert(rl_over < 0);
     assert(rs.rate_allow_redis("rl:other", 1, 60000) == 0);
 
+    // Per-worker connection pool: lazy dial, reuse, pinned raw slot, limiter.
+    var rpool, rpool_ok = honk_redis::redis_pool_new("127.0.0.1", port);
+    assert(rpool_ok);
+    assert(honk_redis::redis_pool_set(rpool, "pool:k", "v1", 60));
+    var pval: u8[>..] = [];
+    let pgv, pgok = honk_redis::redis_pool_get(rpool, "pool:k", pval);
+    assert(pgok && pgv == "v1");
+    let pinc, pincok = honk_redis::redis_pool_incr(rpool, "pool:n");
+    assert(pincok && pinc == 1);
+    let pn, pnok = honk_redis::redis_pool_del(rpool, "pool:k");
+    assert(pnok && pn == 1);
+    assert(honk_redis::redis_pool_rate_allow(rpool, "rl:pool", 2, 60000) == 1);
+
+    let pslot = honk_redis::redis_pool_checkout(rpool);
+    assert(pslot >= 0);
+    var raw_w: u8[>..] = [];
+    honk_redis::resp_start(raw_w, 1);
+    honk_redis::resp_arg(raw_w, "PING");
+    var raw_out: u8[>..] = [];
+    let prep = honk_redis::redis_pool_cmd(rpool, pslot, raw_w[..], raw_out);
+    assert(prep.kind == honk_redis::RESP_SIMPLE);
+    honk_redis::redis_pool_release(rpool, pslot);
+    honk_redis::redis_pool_close(rpool);
+
     rs.redis_close();
 
     print("ALL REDIS RESP2 + TLS + STREAMS + LOCKS TESTS PASSED");

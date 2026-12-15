@@ -1098,3 +1098,153 @@ fn rate_allow_redis(r: Redis&, key: const u8[:], max_reqs: i64, window_ms: i64) 
     if rep.kind == RESP_INT { return rep.int_val; }
     return -1;
 }
+
+// --- Per-worker Redis connection pool (4 slots, lazy dial + auto-reconnect) ---
+//
+// A worker serves one request at a time: the pool provides connection reuse
+// and recovery, not extra concurrency (scale with HONK_WORKERS).
+
+const REDIS_POOL_SLOTS: i64 = 4;
+
+struct RedisPool {
+    conns: Redis[4],
+    used: bool[4],
+    port: i32,
+    timeout_ms: i32,
+    selected_db: i64,
+    host_buf: u8[256], host_len: i64,
+    ca_buf: u8[256], ca_len: i64,
+    user_buf: u8[64], user_len: i64,
+    pw_buf: u8[128], pw_len: i64,
+}
+
+fn redis_pool_new(host: const u8[:], port: i32 = 6379, timeout_ms: i32 = 3000,
+                  ca_file: const u8[:] = "", password: const u8[:] = "",
+                  user: const u8[:] = "", db: i64 = -1) -> RedisPool, bool {
+    var p = RedisPool {
+        conns: [rd_empty(timeout_ms, port, false, false); 4],
+        used: [false; 4],
+        port: port,
+        timeout_ms: timeout_ms,
+        selected_db: db,
+        host_buf: [0; 256], host_len: 0,
+        ca_buf: [0; 256], ca_len: 0,
+        user_buf: [0; 64], user_len: 0,
+        pw_buf: [0; 128], pw_len: 0,
+    };
+    if host.len == 0 || host.len >= 256 || ca_file.len >= 256
+    || password.len >= 128 || user.len >= 64 {
+        return p, false;
+    }
+    p.host_len = rd_copy_cfg(p.host_buf[..], host);
+    p.ca_len = rd_copy_cfg(p.ca_buf[..], ca_file);
+    p.user_len = rd_copy_cfg(p.user_buf[..], user);
+    p.pw_len = rd_copy_cfg(p.pw_buf[..], password);
+    return p, true;
+}
+
+fn redis_pool_dial(p: RedisPool&, i: i64) -> bool {
+    var conn, ok = redis_connect(p.host_buf[..p.host_len], p.port, p.timeout_ms, p.ca_buf[..p.ca_len]);
+    if !ok { return false; }
+    if p.pw_len > 0 {
+        let aok = if p.user_len > 0 {
+            auth_user(conn, p.user_buf[..p.user_len], p.pw_buf[..p.pw_len])
+        } else {
+            auth(conn, p.pw_buf[..p.pw_len])
+        };
+        if !aok {
+            redis_close(conn);
+            return false;
+        }
+    }
+    if p.selected_db >= 0 && !select_db(conn, p.selected_db) {
+        redis_close(conn);
+        return false;
+    }
+    p.conns[i] = conn;
+    return true;
+}
+
+// Claim a free slot (dialing/reconnecting as needed). Returns the slot index or -1.
+fn redis_pool_checkout(p: RedisPool&) -> i64 {
+    for i in REDIS_POOL_SLOTS {
+        if p.used[i] { continue; }
+        if p.conns[i].fd < 0 {
+            if !redis_pool_dial(p, i) { return -1; }
+        } else if !redis_ensure_connected(p.conns[i]) {
+            redis_close(p.conns[i]);
+            if !redis_pool_dial(p, i) { return -1; }
+        }
+        p.used[i] = true;
+        return i;
+    }
+    return -1;
+}
+
+fn redis_pool_release(p: RedisPool&, i: i64) {
+    if i >= 0 && i < REDIS_POOL_SLOTS { p.used[i] = false; }
+}
+
+fn redis_pool_close(p: RedisPool&) {
+    for i in REDIS_POOL_SLOTS {
+        if p.conns[i].fd >= 0 || p.conns[i].tls != 0 { redis_close(p.conns[i]); }
+        p.used[i] = false;
+    }
+}
+
+// Run a raw RESP command on a pinned slot (MULTI/EXEC/WATCH flows).
+fn redis_pool_cmd(p: RedisPool&, i: i64, wire: const u8[:], out: u8[>..]&) -> RespReply {
+    if i < 0 || i >= REDIS_POOL_SLOTS || !p.used[i] {
+        return RespReply { kind: RESP_ERR_IO, int_val: 0, off: 0, len: 0 };
+    }
+    return raw_cmd(p.conns[i], wire, out);
+}
+
+fn redis_pool_get(p: RedisPool&, key: const u8[:], out: u8[>..]&) -> const u8[:], bool {
+    let i = redis_pool_checkout(p);
+    if i < 0 { return "", false; }
+    let v, ok = get(p.conns[i], key, out);
+    redis_pool_release(p, i);
+    return v, ok;
+}
+
+fn redis_pool_set(p: RedisPool&, key: const u8[:], val: const u8[:], ex_sec: i64 = 0) -> bool {
+    let i = redis_pool_checkout(p);
+    if i < 0 { return false; }
+    let ok = set(p.conns[i], key, val, ex_sec);
+    redis_pool_release(p, i);
+    return ok;
+}
+
+fn redis_pool_del(p: RedisPool&, key: const u8[:]) -> i64, bool {
+    let i = redis_pool_checkout(p);
+    if i < 0 { return 0, false; }
+    let n, ok = del(p.conns[i], key);
+    redis_pool_release(p, i);
+    return n, ok;
+}
+
+fn redis_pool_incr(p: RedisPool&, key: const u8[:]) -> i64, bool {
+    let i = redis_pool_checkout(p);
+    if i < 0 { return 0, false; }
+    let v, ok = incr(p.conns[i], key);
+    redis_pool_release(p, i);
+    return v, ok;
+}
+
+fn redis_pool_publish(p: RedisPool&, channel: const u8[:], msg: const u8[:]) -> i64, bool {
+    let i = redis_pool_checkout(p);
+    if i < 0 { return 0, false; }
+    let v, ok = publish(p.conns[i], channel, msg);
+    redis_pool_release(p, i);
+    return v, ok;
+}
+
+// Distributed fixed-window limiter over the pool.
+fn redis_pool_rate_allow(p: RedisPool&, key: const u8[:], max_reqs: i64, window_ms: i64) -> i64 {
+    let i = redis_pool_checkout(p);
+    if i < 0 { return -1; }
+    let v = rate_allow_redis(p.conns[i], key, max_reqs, window_ms);
+    redis_pool_release(p, i);
+    return v;
+}
