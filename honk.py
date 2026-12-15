@@ -133,13 +133,12 @@ def cmd_doctor(_args):
     return 0 if ok else 1
 
 
-PINNED_GOOSE = "2239b92eb2ae0e8f390f98640b09ff57a17698fc"
+PINNED_GOOSE = "052dc6ff8d749decc0346ee1bb73dc2772385115"  # v2026.6
 GOOSE_UPSTREAM = "https://github.com/aardappel/goose.git"
-GOOSE_PREBUILT_URL = (
-    "https://github.com/ZeDoExter/Honk/releases/download/"
-    f"goose-{PINNED_GOOSE[:9]}/goose-linux-x86_64-{PINNED_GOOSE[:9]}.tar.gz"
-)
-GOOSE_PREBUILT_SHA256 = "53dd95d8f78c116692d44f7a8b72d9da3e828e5f9f3bd41ad121ae7c8542032d"
+# No prebuilt bundle has been published for this pin yet: setup builds from
+# source (a few minutes) until one is uploaded to the Honk releases.
+GOOSE_PREBUILT_URL = ""
+GOOSE_PREBUILT_SHA256 = ""
 GOOSE_MAX_TARBALL_BYTES = 32 * 1024 * 1024
 
 
@@ -282,9 +281,9 @@ def cmd_setup(args):
         print("goose already installed at pinned commit; verifying...")
         return cmd_doctor([])
     is_linux_x64 = platform.system() == "Linux" and platform.machine() in ("x86_64", "amd64")
-    if not from_source and is_linux_x64 and not os.path.isdir(os.path.join(repo, ".git")):
-        url = os.environ.get("HONK_GOOSE_URL", GOOSE_PREBUILT_URL)
-        sha = os.environ.get("HONK_GOOSE_SHA256", GOOSE_PREBUILT_SHA256)
+    url = os.environ.get("HONK_GOOSE_URL", GOOSE_PREBUILT_URL)
+    sha = os.environ.get("HONK_GOOSE_SHA256", GOOSE_PREBUILT_SHA256)
+    if not from_source and is_linux_x64 and url and not os.path.isdir(os.path.join(repo, ".git")):
         res = install_prebuilt_goose(repo, url, sha)
         if res == "ok":
             return cmd_doctor([])

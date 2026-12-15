@@ -7,7 +7,7 @@ and zero per-request heap allocations — at `95%` of hand-written C speed.
 
 ```sh
 git clone https://github.com/ZeDoExter/Honk.git && cd Honk
-./honk setup                               # ~2s prebuilt Goose (SHA-256 verified, or --from-source)
+./honk setup                               # prebuilt Goose when published (SHA-256 verified), else source build
 ./honk new my-api && ./honk dev my-api     # scaffold single main.goose + auto-reload
 curl http://127.0.0.1:18080/               # Hello from my-api!
 ```
@@ -153,7 +153,7 @@ no pre-serialized literals, no strawman configs.
 
 **Today**:
 
-- **CLI & packaging**: `./honk` CLI (`setup` ~2s prebuilt Goose + SHA-256 verify / `doctor` / `new [--git]` / `dev` / `build` / `test`, `ccache`-accelerated C compiles), zero-sidecar root package (`import honk from "ZeDoExter/Honk@v1.3.1";`), static musl `FROM scratch` Dockerfiles (`167 KB` quickstart, `1.82 MB` auth_ssr), GitHub Actions CI.
+- **CLI & packaging**: `./honk` CLI (`setup` (prebuilt Goose + SHA-256 verify when published, else source build) / `doctor` / `new [--git]` / `dev` / `build` / `test`, `ccache`-accelerated C compiles), zero-sidecar root package (`import honk from "ZeDoExter/Honk@v1.3.1";`), static musl `FROM scratch` Dockerfiles (`167 KB` quickstart, `1.82 MB` auth_ssr), GitHub Actions CI.
 - **Routing, config, & lifecycle**: `honk::listen`, unified zero-copy pattern routing (`get`/`post`/`put`/`patch`/`delete`/`options`/`all`, nestable `app.group("/api")`, up to 8 named `:params` + `param_dec` + suffixes like `/todos/:id/toggle`, `/*` `app.tail`, typed `*_int` routes, automatic `404`/`405`), `honk::env` / `env_or` / `env_int_or` / `load_dotenv`, `app.cors()` / `app.cors_cfg()` (origin allowlist + `Vary: Origin`), `app.bearer()`, `app.rate_limit()` / `rate_limit_key()`, `app.json_errors()`, `app.server_timing()`, `app.request_id()`, single-write NDJSON `app.access_log()`, `app.after()`.
 - **JSON, forms, & streaming**: nested `app.json` / `app.json_list` streaming (`j.set`, `j.obj`, `j.arr`) + field-named `require_*` validators (string, int, float, bool), URL-encoded forms (`app.form`, `require_form`) + zero-copy RFC 7578 `multipart/form-data` uploads (`app.multipart_file`, `each_part`), inbound `Transfer-Encoding: chunked` decoding (`CL+TE` smuggling defense), outbound chunked streaming (`app.stream`) + Server-Sent Events (`app.sse`).
 - **Static & media delivery**: kernel-`sendfile` `static_dir` / `static_dir_cached` / `static_file` + single-binary compile-time `app.embed` (`embed_file`), `ETag`/`304`, `Last-Modified`/`If-Modified-Since`, single-range `Range` (`206`/`416`) + `If-Range`, and zero-CPU precompressed `.br`/`.gz` sidecars.

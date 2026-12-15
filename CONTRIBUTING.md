@@ -31,8 +31,8 @@ any of this — see [`docs/QUICKSTART.md`](docs/QUICKSTART.md) instead.
    `request_run` forward in `honk_serve`). Never `return`/`break` inside a
    block (it exits the enclosing function/loop); use `if`/`else`. `thread_fn`
    must be top-level and cannot be generic or passed as a value.
-6. **Pinned toolchain.** Goose `2239b92e` (`v2026.4-78-g2239b92e`, runtime
-   `68cc5acec0ef`), GCC 13.3, WSL2 Ubuntu 24.04. Don't upgrade casually:
+6. **Pinned toolchain.** Goose `052dc6ff` (`v2026.6`, runtime
+   `7dae532b125a`), GCC 13.3, WSL2 Ubuntu 24.04. Don't upgrade casually:
    `honk_rref.h` asserts will fail the build if layouts drift.
 
 ## Package layout

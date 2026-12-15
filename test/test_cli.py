@@ -149,10 +149,10 @@ def test_setup_prebuilt_and_sha256_check():
         gbin = os.path.join(stage, "goose_repo", "build-linux", "goose")
         os.makedirs(os.path.dirname(gbin))
         with open(gbin, "w") as f:
-            f.write("#!/bin/sh\necho 'goose v2026.4-78-g2239b92e (runtime 68cc5acec0ef)'\n")
+            f.write("#!/bin/sh\necho 'goose v2026.6-052dc6ff8 (runtime 7dae532b125a)'\n")
         os.chmod(gbin, 0o755)
         with open(os.path.join(stage, "goose_repo", ".honk-goose-rev"), "w") as f:
-            f.write("2239b92eb2ae0e8f390f98640b09ff57a17698fc\n")
+            f.write("052dc6ff8d749decc0346ee1bb73dc2772385115\n")
 
         serve_dir = os.path.join(tmp, "www")
         os.makedirs(serve_dir)
@@ -201,7 +201,7 @@ def test_setup_prebuilt_and_sha256_check():
             dt = time.monotonic() - t0
             assert ro.returncode == 0, f"setup failed: {ro.stdout}\n{ro.stderr}"
             assert "SHA-256 verified" in ro.stdout, ro.stdout
-            assert "[OK] goose pinned (2239b92eb)" in ro.stdout, ro.stdout
+            assert "[OK] goose pinned (052dc6ff8)" in ro.stdout, ro.stdout
             assert "[OK] goose prebuilt (verified)" in ro.stdout, ro.stdout
 
             # 3. Unknown flag returns 2

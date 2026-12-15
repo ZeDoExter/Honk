@@ -40,8 +40,8 @@
 
 ## D-005: Stack Discipline Isolation, Pinned Compiler Commit, and Per-Connection Resource Caps (Requirements E & F)
 - **Pinned Goose Compiler Commit**:
-  - Commit hash: `2239b92eb2ae0e8f390f98640b09ff57a17698fc` (`v2026.4-78-g2239b92e`)
-  - Runtime hash: `68cc5acec0ef`
+  - Commit hash: `052dc6ff8d749decc0346ee1bb73dc2772385115` (`v2026.6`)
+  - Runtime hash: `7dae532b125a`
 - **Stack Discipline Isolation ([src/shim/honk_rref.h](file:///c:/Users/navap/Desktop/Nav/Personal/Honk/src/shim/honk_rref.h))**:
   - All manipulation of `gs_rref`, `gs_rhdr` (`base`, `len`), and `gs_stack` (`top`) is isolated in a single header, [src/shim/honk_rref.h](file:///c:/Users/navap/Desktop/Nav/Personal/Honk/src/shim/honk_rref.h).
   - Compile-time `_Static_assert` checks in `honk_rref.h` verify the exact sizes and field offsets of `gs_stack`, `gs_rhdr`, and `gs_rref` against `goose.h`.
@@ -133,12 +133,12 @@
   2. **Opt-in `src/honk_openapi/honk_openapi.goose`**: `app.openapi(route, title, version) { spec => … }` translates Honk `:param`/`*` patterns to OpenAPI `{param}` templates + typed path parameters, merges same-path methods into valid single-key JSON objects, and pairs with `app.docs(route, spec_url, title)` for zero-dependency interactive Scalar docs (`0` bytes in apps not importing it).
 
 ## D-019: Toolchain Reproducibility — Pin-by-Hash, Fingerprints, No Vendor Blob
-- **Context**: Honk builds on a Goose compiler pinned to commit `2239b92eb` (ahead of upstream tag `v2026.4`); a silent toolchain drift would invalidate every benchmark and sanitizer gate.
+- **Context**: Honk builds on a Goose compiler pinned to commit `052dc6ff8` (upstream tag `v2026.6`); a silent toolchain drift would invalidate every benchmark and sanitizer gate.
 - **Decision**:
   1. **Pin-by-hash, not vendoring**: `goose_repo/` (119 MB with build outputs, 28 MB source-only) stays git-ignored and is cloned + checked out to `PINNED_GOOSE` by `./honk setup`; committing the blob would bloat the repo for zero gain.
   2. **Enforcement + audit trail**: `./honk doctor` fails when the checkout drifts from the pin (and warns on a dirty tree); every `./honk build` stamps a `<binary>.build-info` sidecar (goose version/commit, cc, honk HEAD, asan, timestamp).
   3. **CI is the clean room**: `.github/workflows/ci.yml` runs `setup` + full `./honk test` from scratch on every push; a green CI run is the reproducibility proof.
-  4. **Upstream tracking**: re-pin only onto a newer upstream *tag* (currently ahead of `v2026.4`); until one lands, the pin + fingerprint above is the policy.
+  4. **Upstream tracking**: re-pin only onto a newer upstream *tag* (currently `v2026.6`); until one lands, the pin + fingerprint above is the policy.
 
 ## D-020: Non-Blocking WebSocket Turns (Core Pump + Opt-In Dispatch)
 - **Context**: Blocking `each_msg` loops pinned a whole worker per connection; idle sockets starved HTTP on small machines.
