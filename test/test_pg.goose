@@ -146,5 +146,25 @@ fn main() {
     assert(!ubad_ok);
     url_bad.pg_close();
 
+    // 8. Per-worker connection pool: lazy dial, reuse, params, broken-slot recovery.
+    var pool, pool_ok = honk_pg::pg_pool_new("127.0.0.1", port, "ada", "s3cr3t-pg!", "appdb", 2000);
+    assert(pool_ok);
+    assert(honk_pg::pg_pool_exec(pool, "SELECT 1"));
+    let pj, pjok = honk_pg::pg_pool_query_json(pool, "SELECT * FROM items", out);
+    assert(pjok && pj.len > 0);
+    var pb4: u8[>..] = [];
+    var p4 = honk_pg::pg_params(pb4);
+    p4.add(1);
+    let pj1, pj1ok = honk_pg::pg_pool_query_json_params(pool, "SELECT * FROM items WHERE id=$1", p4, out);
+    assert(pj1ok && pj1.len > 0);
+    for i in 6 {
+        assert(honk_pg::pg_pool_exec(pool, "SELECT 1"));
+    }
+    // Mid-flight drop fails once, then the slot re-dials on the next checkout.
+    assert(!honk_pg::pg_pool_exec(pool, "SELECT '__drop_mid__'"));
+    let recovered = honk_pg::pg_pool_exec(pool, "SELECT 1");
+    if !recovered { assert(honk_pg::pg_pool_exec(pool, "SELECT 1")); }
+    honk_pg::pg_pool_close(pool);
+
     print("ALL POSTGRES WIRE V3 + SCRAM-SHA-256 + TLS TESTS PASSED");
 }

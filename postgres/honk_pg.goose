@@ -1058,3 +1058,154 @@ fn pg_json_one(app: honk::Ctx&, pg: Pg&, sql: const u8[:], p: PgParams&) {
     else if n == 0 { app.json_error(404, "not found"); }
     else { app.json_raw(200, body); }
 }
+
+// --- Per-worker PostgreSQL connection pool (4 slots, lazy dial + auto-reconnect) ---
+//
+// A Honk worker handles one request at a time, so the pool's value is
+// connection reuse and fast recovery (a broken slot re-dials on checkout),
+// not extra concurrency: scale DB concurrency with HONK_WORKERS or an
+// external pooler (PgBouncer).
+
+const PG_POOL_SLOTS: i64 = 4;
+
+fn pg_empty() -> Pg {
+    return Pg {
+        fd: -1, tls: 0, timeout_ms: 0, port: 0, ssl_mode: 0,
+        rx: [0; 4096], rx_pos: 0, rx_len: 0,
+        err_buf: [0; 256], err_len: 0,
+        host_buf: [0; 256], host_len: 0,
+        user_buf: [0; 128], user_len: 0,
+        pw_buf: [0; 128], pw_len: 0,
+        db_buf: [0; 128], db_len: 0,
+        ca_buf: [0; 256], ca_len: 0,
+    };
+}
+
+struct PgPool {
+    conns: Pg[4],
+    used: bool[4],
+    port: i32,
+    timeout_ms: i32,
+    ssl_mode: i32, // 0=disable, 1=require, 2=verify-full
+    host_buf: u8[256], host_len: i64,
+    user_buf: u8[128], user_len: i64,
+    pw_buf: u8[128], pw_len: i64,
+    db_buf: u8[128], db_len: i64,
+    ca_buf: u8[256], ca_len: i64,
+}
+
+fn pg_pool_new(host: const u8[:], port: i32, user: const u8[:], password: const u8[:],
+               database: const u8[:], timeout_ms: i32 = 5000,
+               sslmode: const u8[:] = "disable", ca_file: const u8[:] = "") -> PgPool, bool {
+    var p = PgPool {
+        conns: [pg_empty(); 4],
+        used: [false; 4],
+        port: port,
+        timeout_ms: timeout_ms,
+        ssl_mode: 0,
+        host_buf: [0; 256], host_len: 0,
+        user_buf: [0; 128], user_len: 0,
+        pw_buf: [0; 128], pw_len: 0,
+        db_buf: [0; 128], db_len: 0,
+        ca_buf: [0; 256], ca_len: 0,
+    };
+    if sslmode == "disable" {
+        p.ssl_mode = 0;
+    } else if sslmode == "require" {
+        p.ssl_mode = 1;
+    } else if sslmode == "verify-full" {
+        p.ssl_mode = 2;
+    } else {
+        return p, false;
+    }
+    p.host_len = pg_copy_cfg(p.host_buf[..], host);
+    p.user_len = pg_copy_cfg(p.user_buf[..], user);
+    p.pw_len = pg_copy_cfg(p.pw_buf[..], password);
+    p.db_len = pg_copy_cfg(p.db_buf[..], database);
+    p.ca_len = pg_copy_cfg(p.ca_buf[..], ca_file);
+    return p, true;
+}
+
+fn pg_pool_dial(p: PgPool&, i: i64) -> bool {
+    let ssl = if p.ssl_mode == 1 {
+        "require"
+    } else if p.ssl_mode == 2 {
+        "verify-full"
+    } else {
+        "disable"
+    };
+    let conn, ok = pg_connect(
+        p.host_buf[..p.host_len], p.port,
+        p.user_buf[..p.user_len], p.pw_buf[..p.pw_len], p.db_buf[..p.db_len],
+        p.timeout_ms, ssl, p.ca_buf[..p.ca_len],
+    );
+    if !ok { return false; }
+    p.conns[i] = conn;
+    return true;
+}
+
+// Claim a free slot (dialing/reconnecting as needed). Returns the slot index or -1.
+fn pg_pool_checkout(p: PgPool&) -> i64 {
+    for i in PG_POOL_SLOTS {
+        if p.used[i] { continue; }
+        if p.conns[i].fd < 0 {
+            if !pg_pool_dial(p, i) { return -1; }
+        } else if !pg_ensure_connected(p.conns[i]) {
+            pg_close(p.conns[i]);
+            if !pg_pool_dial(p, i) { return -1; }
+        }
+        p.used[i] = true;
+        return i;
+    }
+    return -1;
+}
+
+fn pg_pool_release(p: PgPool&, i: i64) {
+    if i >= 0 && i < PG_POOL_SLOTS { p.used[i] = false; }
+}
+
+fn pg_pool_close(p: PgPool&) {
+    for i in PG_POOL_SLOTS {
+        if p.conns[i].fd >= 0 { pg_close(p.conns[i]); }
+        p.used[i] = false;
+    }
+}
+
+fn pg_pool_exec(p: PgPool&, sql: const u8[:]) -> bool {
+    let i = pg_pool_checkout(p);
+    if i < 0 { return false; }
+    let ok = pg_exec(p.conns[i], sql);
+    pg_pool_release(p, i);
+    return ok;
+}
+
+fn pg_pool_query_json(p: PgPool&, sql: const u8[:], out: u8[>..]&) -> const u8[:], bool {
+    let i = pg_pool_checkout(p);
+    if i < 0 { return "", false; }
+    let body, ok = pg_query_json(p.conns[i], sql, out);
+    pg_pool_release(p, i);
+    return body, ok;
+}
+
+fn pg_pool_query_json_params(p: PgPool&, sql: const u8[:], params: PgParams&,
+                             out: u8[>..]&) -> const u8[:], bool {
+    let i = pg_pool_checkout(p);
+    if i < 0 { return "", false; }
+    let body, ok = pg_query_json_params(p.conns[i], sql, params, out);
+    pg_pool_release(p, i);
+    return body, ok;
+}
+
+fn pg_pool_json(app: honk::Ctx&, p: PgPool&, sql: const u8[:]) {
+    let i = pg_pool_checkout(p);
+    if i < 0 { app.json_error(503, "db pool exhausted"); return; }
+    pg_json(app, p.conns[i], sql);
+    pg_pool_release(p, i);
+}
+
+fn pg_pool_json_params(app: honk::Ctx&, p: PgPool&, sql: const u8[:], params: PgParams&) {
+    let i = pg_pool_checkout(p);
+    if i < 0 { app.json_error(503, "db pool exhausted"); return; }
+    pg_json_params(app, p.conns[i], sql, params);
+    pg_pool_release(p, i);
+}
