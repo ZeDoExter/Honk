@@ -68,7 +68,7 @@ fn main() {
     hdr_in.append("traceparent: ");
     hdr_in.append(tp);
     hdr_in.append("\r\nX-Origin: api-gw");
-    assert(pub_c.nats_hpub("events.trace", hdr_in[..], "span-payload"));
+    assert(sub_c.nats_hpub("events.trace", hdr_in[..], "span-payload"));
 
     let m2, st2 = sub_c.nats_next(subj_buf, reply_buf, hdrs_buf, payload_buf, 2000);
     assert(st2 == 1 && m2.has_headers && m2.sid == 2);
@@ -90,7 +90,7 @@ fn main() {
     // UNSUB stops delivery
     assert(sub_c.nats_unsub(1));
     assert(sub_c.nats_unsub(2));
-    assert(pub_c.nats_pub("orders.created", "after-unsub"));
+    assert(sub_c.nats_pub("orders.created", "after-unsub"));
     let _, st_after = sub_c.nats_next(subj_buf, reply_buf, hdrs_buf, payload_buf, 60);
     assert(st_after == 0);
 
