@@ -1029,7 +1029,10 @@ int32_t honk_worker_init(int32_t port) {
     return 0;
 }
 
+static void honk_sd_notify(const char *state);
+
 void honk_worker_shutdown(void) {
+    honk_sd_notify("STOPPING=1\n");
     honk_shm_t *shm_start = atomic_load_explicit(&g_shm_ptr, memory_order_acquire);
     if (shm_start) {
         atomic_store_explicit(&shm_start->draining, 1, memory_order_release);
@@ -1146,7 +1149,58 @@ void honk_worker_shutdown(void) {
     }
 }
 
+/* --- systemd sd_notify (zero dependency: raw AF_UNIX SOCK_DGRAM) --- */
+static __thread int t_sd_ready = 0;
+static __thread int64_t t_sd_last_wd_ms = 0;
+
+static void honk_sd_notify(const char *state) {
+    const char *sock = getenv("NOTIFY_SOCKET");
+    if (!sock || !sock[0]) return;
+    size_t len = strlen(sock);
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sun_family = AF_UNIX;
+    socklen_t alen;
+    if (sock[0] == '@') {
+        /* Abstract namespace: leading NUL, address length excludes the terminator. */
+        if (len + 1 > sizeof(sa.sun_path)) return;
+        sa.sun_path[0] = '\0';
+        memcpy(sa.sun_path + 1, sock + 1, len - 1);
+        alen = (socklen_t)(sizeof(sa) - sizeof(sa.sun_path) + len);
+    } else {
+        if (len >= sizeof(sa.sun_path)) return;
+        memcpy(sa.sun_path, sock, len + 1);
+        alen = (socklen_t)(sizeof(sa) - sizeof(sa.sun_path) + len + 1);
+    }
+    int nfd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (nfd < 0) return;
+    (void)sendto(nfd, state, strlen(state), MSG_NOSIGNAL, (struct sockaddr *)&sa, alen);
+    close(nfd);
+}
+
+static void honk_sd_ready(void) {
+    if (t_sd_ready) return;
+    honk_sd_notify("READY=1\n");
+    t_sd_ready = 1;
+}
+
+static void honk_sd_watchdog(void) {
+    const char *wd = getenv("WATCHDOG_USEC");
+    if (!wd || !wd[0]) return;
+    long long usec = strtoll(wd, NULL, 10);
+    if (usec <= 0) return;
+    int64_t now = honk_now_ns() / 1000000;
+    int64_t interval = usec / 2000; /* ping at half the watchdog interval */
+    if (interval < 1) interval = 1;
+    if (t_sd_last_wd_ms == 0 || now - t_sd_last_wd_ms >= interval) {
+        honk_sd_notify("WATCHDOG=1\n");
+        t_sd_last_wd_ms = now;
+    }
+}
+
 int32_t honk_wait(int32_t *out_fds, uint8_t *out_date29, int32_t timeout_ms) {
+    honk_sd_ready();
+    honk_sd_watchdog();
     int nfds = epoll_wait(tls_epfd, tls_events, HONK_MAX_EVENTS, (int)timeout_ms);
     update_tls_clock_and_date();
     memcpy(out_date29, tls_date_str, 29);

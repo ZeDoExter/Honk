@@ -205,6 +205,61 @@ def test_04_partial_send_eagain_and_epollout_resume(port: int):
     print(f"  [PASS] test_04_partial_send_eagain_and_epollout_resume (tx_queued={st_after['tx_queued'] - st_before['tx_queued']})")
 
 
+def test_11_sd_notify(server_bin: str, port: int):
+    sock_path = f"/tmp/honk_notify_{os.getpid()}_{port}.sock"
+    try:
+        os.unlink(sock_path)
+    except OSError:
+        pass
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    s.bind(sock_path)
+    s.settimeout(5.0)
+    env = dict(os.environ)
+    env["NOTIFY_SOCKET"] = sock_path
+    env["WATCHDOG_USEC"] = "200000"
+    proc = subprocess.Popen(
+        [server_bin, str(port), "30000", "10000", "1"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    try:
+        wait_for_port(port)
+        msgs = []
+        for _ in range(8):
+            try:
+                msgs.append(s.recvfrom(4096)[0])
+            except socket.timeout:
+                break
+        assert msgs and b"READY=1" in msgs[0], msgs
+        assert any(b"WATCHDOG=1" in m for m in msgs), msgs
+
+        raw_request(port, b"POST /__shutdown HTTP/1.1\r\nHost: localhost\r\n\r\n", recv_timeout=1.0)
+        stopping = False
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            try:
+                if b"STOPPING=1" in s.recvfrom(4096)[0]:
+                    stopping = True
+                    break
+            except socket.timeout:
+                break
+        assert stopping, "no STOPPING=1 datagram"
+    finally:
+        try:
+            _, stderr = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            _, stderr = proc.communicate()
+        s.close()
+        try:
+            os.unlink(sock_path)
+        except OSError:
+            pass
+        assert proc.returncode == 0, (proc.returncode, stderr)
+    print("  [PASS] test_11_sd_notify (READY/WATCHDOG/STOPPING)")
+
 def test_10_runtime_body_limit(port: int):
     # $HONK_MAX_BODY_SIZE=2 MiB + $HONK_MAX_PENDING_TX=4 MiB override the 1 MiB defaults.
     body_2mb = b"B" * 2097152
@@ -535,7 +590,9 @@ def run_suite(server_bin: str, base_port: int, label: str):
             print(f"STDERR from {label} fast server (rc={proc_fast.returncode}):\n{stderr_fast}")
             raise AssertionError(f"Sanitizer or runtime error (rc={proc_fast.returncode}): {stderr_fast}")
 
-    print(f"=== ALL 10 CORRECTNESS TESTS PASSED [{label}] ===\n")
+    test_11_sd_notify(server_bin, base_port + 3)
+
+    print(f"=== ALL 11 CORRECTNESS TESTS PASSED [{label}] ===\n")
 
 
 if __name__ == "__main__":
