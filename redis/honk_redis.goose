@@ -1079,3 +1079,22 @@ fn lock_release(r: Redis&, key: const u8[:], token: const u8[:]) -> bool {
     let rep = raw_cmd(r, w[..], out);
     return rep.kind == RESP_INT && rep.int_val == 1;
 }
+
+// Distributed fixed-window rate limit (atomic INCR + PEXPIRE via Lua, so every
+// worker shares one counter). Returns the remaining quota (>= 0), or a negative
+// retry-after in milliseconds when the limit is exceeded.
+fn rate_allow_redis(r: Redis&, key: const u8[:], max_reqs: i64, window_ms: i64) -> i64 {
+    if key.len == 0 || max_reqs < 1 || window_ms < 1 { return -1; }
+    var w: u8[>..] = [];
+    resp_start(w, 6);
+    resp_arg(w, "EVAL");
+    resp_arg(w, "local n=redis.call('INCR',KEYS[1]) if n==1 then redis.call('PEXPIRE',KEYS[1],ARGV[2]) end local t=redis.call('PTTL',KEYS[1]) if n>tonumber(ARGV[1]) then return -t end return tonumber(ARGV[1])-n");
+    resp_arg(w, "1");
+    resp_arg(w, key);
+    resp_arg_int(w, max_reqs);
+    resp_arg_int(w, window_ms);
+    var out: u8[>..] = [];
+    let rep = raw_cmd(r, w[..], out);
+    if rep.kind == RESP_INT { return rep.int_val; }
+    return -1;
+}

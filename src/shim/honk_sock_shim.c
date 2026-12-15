@@ -96,6 +96,93 @@ static int hsock_finish_connect(int fd, int timeout_ms) {
     return 0;
 }
 
+/* Small per-thread DNS result cache. getaddrinfo() has no timeout parameter,
+ * so at least hot upstream hosts are resolved once per TTL instead of once
+ * per request. */
+#define HSOCK_DNS_ENTRIES 8
+#define HSOCK_DNS_ADDRS    8
+#define HSOCK_DNS_TTL_MS   60000
+
+typedef struct {
+    int used;
+    char host[256];
+    int64_t expires_ms;
+    int32_t n;
+    struct sockaddr_storage addr[HSOCK_DNS_ADDRS];
+    socklen_t addrlen[HSOCK_DNS_ADDRS];
+} hsock_dns_entry;
+
+static __thread hsock_dns_entry t_dns[HSOCK_DNS_ENTRIES];
+
+static hsock_dns_entry *hsock_dns_lookup(const char *hbuf) {
+    int64_t now = hsock_now_ms();
+    for (int i = 0; i < HSOCK_DNS_ENTRIES; i++) {
+        hsock_dns_entry *e = &t_dns[i];
+        if (e->used && e->expires_ms > now && strcmp(e->host, hbuf) == 0) return e;
+    }
+    return NULL;
+}
+
+static void hsock_dns_store(const char *hbuf, struct addrinfo *res) {
+    size_t hl = strlen(hbuf);
+    if (hl == 0 || hl >= sizeof(t_dns[0].host)) return;
+    int64_t now = hsock_now_ms();
+    hsock_dns_entry *slot = NULL;
+    for (int i = 0; i < HSOCK_DNS_ENTRIES; i++) {
+        hsock_dns_entry *e = &t_dns[i];
+        if (!e->used || e->expires_ms <= now) { slot = e; break; }
+    }
+    if (!slot) {
+        /* Evict the entry closest to expiry. */
+        slot = &t_dns[0];
+        for (int i = 1; i < HSOCK_DNS_ENTRIES; i++) {
+            if (t_dns[i].expires_ms < slot->expires_ms) slot = &t_dns[i];
+        }
+    }
+    memcpy(slot->host, hbuf, hl + 1);
+    slot->expires_ms = now + HSOCK_DNS_TTL_MS;
+    slot->n = 0;
+    for (struct addrinfo *ai = res; ai && slot->n < HSOCK_DNS_ADDRS; ai = ai->ai_next) {
+        if ((ai->ai_family != AF_INET && ai->ai_family != AF_INET6) ||
+            ai->ai_addrlen > sizeof(struct sockaddr_storage)) {
+            continue;
+        }
+        memcpy(&slot->addr[slot->n], ai->ai_addr, ai->ai_addrlen);
+        /* Port is filled in per connect, so one entry serves every port. */
+        if (ai->ai_family == AF_INET) {
+            ((struct sockaddr_in *)&slot->addr[slot->n])->sin_port = 0;
+        } else {
+            ((struct sockaddr_in6 *)&slot->addr[slot->n])->sin6_port = 0;
+        }
+        slot->addrlen[slot->n] = (socklen_t)ai->ai_addrlen;
+        slot->n++;
+    }
+    slot->used = slot->n > 0;
+}
+
+static int32_t hsock_try_connect(int family, const struct sockaddr *sa, socklen_t salen,
+                                int32_t port, int timeout_ms) {
+    int cfd = socket(family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (cfd < 0) return -1;
+    int one = 1;
+    setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    /* Cached addresses carry no port (same address serves every port). */
+    struct sockaddr_storage ss;
+    if (salen > sizeof(ss)) { close(cfd); return -1; }
+    memcpy(&ss, sa, salen);
+    if (family == AF_INET) {
+        ((struct sockaddr_in *)&ss)->sin_port = htons((uint16_t)port);
+    } else if (family == AF_INET6) {
+        ((struct sockaddr_in6 *)&ss)->sin6_port = htons((uint16_t)port);
+    }
+    int rc = connect(cfd, (struct sockaddr *)&ss, salen);
+    if (rc == 0 || (rc < 0 && errno == EINPROGRESS && hsock_finish_connect(cfd, timeout_ms) == 0)) {
+        return (int32_t)cfd;
+    }
+    close(cfd);
+    return -1;
+}
+
 /* Connect TCP (IPv4/IPv6/hostname) with connect timeout_ms. Returns fd >= 0 or -1. */
 int32_t hsock_connect_tcp(sl_u8_sock host, int32_t port, int32_t timeout_ms) {
     if (!host.data || host.len <= 0 || host.len >= 256 || port < 1 || port > 65535) {
@@ -104,6 +191,17 @@ int32_t hsock_connect_tcp(sl_u8_sock host, int32_t port, int32_t timeout_ms) {
     char hbuf[256];
     memcpy(hbuf, host.data, (size_t)host.len);
     hbuf[host.len] = '\0';
+
+    hsock_dns_entry *e = hsock_dns_lookup(hbuf);
+    if (e) {
+        for (int32_t i = 0; i < e->n; i++) {
+            int32_t fd = hsock_try_connect(e->addr[i].ss_family, (struct sockaddr *)&e->addr[i],
+                                           e->addrlen[i], port, timeout_ms);
+            if (fd >= 0) return fd;
+        }
+        return -1;
+    }
+
     char pbuf[16];
     snprintf(pbuf, sizeof(pbuf), "%d", (int)port);
 
@@ -114,21 +212,14 @@ int32_t hsock_connect_tcp(sl_u8_sock host, int32_t port, int32_t timeout_ms) {
     struct addrinfo *res = NULL;
     if (getaddrinfo(hbuf, pbuf, &hints, &res) != 0 || !res) return -1;
 
-    int fd = -1;
+    int32_t fd = -1;
     for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
-        int cfd = socket(ai->ai_family, ai->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC, ai->ai_protocol);
-        if (cfd < 0) continue;
-        int one = 1;
-        setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-        int rc = connect(cfd, ai->ai_addr, ai->ai_addrlen);
-        if (rc == 0 || (rc < 0 && errno == EINPROGRESS && hsock_finish_connect(cfd, timeout_ms) == 0)) {
-            fd = cfd;
-            break;
-        }
-        close(cfd);
+        fd = hsock_try_connect(ai->ai_family, ai->ai_addr, (socklen_t)ai->ai_addrlen, port, timeout_ms);
+        if (fd >= 0) break;
     }
+    hsock_dns_store(hbuf, res);
     freeaddrinfo(res);
-    return (int32_t)fd;
+    return fd;
 }
 
 /* Connect Unix domain stream socket with timeout_ms. Returns fd >= 0 or -1. */

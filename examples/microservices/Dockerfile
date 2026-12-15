@@ -25,10 +25,12 @@ RUN ./honk build examples/microservices/gateway.goose \
  && ./honk build examples/microservices/users_svc.goose
 
 FROM alpine:3.21
-RUN apk add --no-cache libssl3 libcrypto3 ca-certificates
+RUN apk add --no-cache libssl3 libcrypto3 ca-certificates \
+ && addgroup -S honk && adduser -S -G honk honk
 WORKDIR /app
 COPY --from=build /honk/examples/microservices/dist/gateway /app/gateway
 COPY --from=build /honk/examples/microservices/dist/users_svc /app/users_svc
+USER honk
 EXPOSE 18080 18081
 ENTRYPOINT ["/app/gateway"]
 CMD ["18080", "http://127.0.0.1:18081", "https://auth.example", "honk-api", "/etc/honk/jwks.json"]

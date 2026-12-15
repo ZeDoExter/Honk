@@ -38,5 +38,7 @@ RUN gcc -O2 -static -s -I/build/shim -I/build/rt \
 # ---- stage 3: scratch runtime (~167 KB total image) ----
 FROM scratch AS runtime
 COPY --from=cc /build/app /app
+# Numeric non-root user (scratch has no /etc/passwd); port 18080 needs no capability.
+USER 65534:65534
 EXPOSE 18080
 ENTRYPOINT ["/app", "18080"]

@@ -253,6 +253,15 @@ fn main() {
     // Can be re-acquired by another owner now
     assert(rs.lock_acquire("dlock:job", "tok-b", 5000));
     assert(rs.lock_release("dlock:job", "tok-b"));
+
+    // Distributed fixed-window rate limit (shared across workers via Redis).
+    assert(rs.rate_allow_redis("rl:job", 3, 60000) == 2);
+    assert(rs.rate_allow_redis("rl:job", 3, 60000) == 1);
+    assert(rs.rate_allow_redis("rl:job", 3, 60000) == 0);
+    let rl_over = rs.rate_allow_redis("rl:job", 3, 60000);
+    assert(rl_over < 0);
+    assert(rs.rate_allow_redis("rl:other", 1, 60000) == 0);
+
     rs.redis_close();
 
     print("ALL REDIS RESP2 + TLS + STREAMS + LOCKS TESTS PASSED");

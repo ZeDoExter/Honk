@@ -62,6 +62,7 @@ class MiniRedis:
         self.subs = {}     # channel -> list[socket]
         self.streams = {}  # stream -> list[(id_bytes, field_bytes, val_bytes)]
         self.groups = {}   # (stream, group) -> {"cursor": int, "pending": dict[id_bytes, (consumer, field, val)]}
+        self.rate = {}     # key -> (count, expire_ms) for the distributed fixed-window limiter
         self.stream_seq = 0
         self.stop_flag = False
 
@@ -302,16 +303,31 @@ class MiniRedis:
                     script = cmd[1]
                     numkeys = int(cmd[2])
                     assert numkeys == 1 and len(cmd) >= 5
-                    key, token = cmd[3], cmd[4]
-                    expected_script = b"if redis.call('get',KEYS[1])==ARGV[1] then return redis.call('del',KEYS[1]) else return 0 end"
-                    assert script == expected_script, f"unexpected EVAL script: {script!r}"
-                    with self.lock:
-                        if self.kv.get(key) == token:
-                            self.kv.pop(key, None)
-                            self.ttls.pop(key, None)
-                            conn.sendall(b":1\r\n")
-                        else:
-                            conn.sendall(b":0\r\n")
+                    key = cmd[3]
+                    lock_script = b"if redis.call('get',KEYS[1])==ARGV[1] then return redis.call('del',KEYS[1]) else return 0 end"
+                    rate_script = b"local n=redis.call('INCR',KEYS[1]) if n==1 then redis.call('PEXPIRE',KEYS[1],ARGV[2]) end local t=redis.call('PTTL',KEYS[1]) if n>tonumber(ARGV[1]) then return -t end return tonumber(ARGV[1])-n"
+                    if script == lock_script:
+                        token = cmd[4]
+                        with self.lock:
+                            if self.kv.get(key) == token:
+                                self.kv.pop(key, None)
+                                self.ttls.pop(key, None)
+                                conn.sendall(b":1\r\n")
+                            else:
+                                conn.sendall(b":0\r\n")
+                    elif script == rate_script:
+                        max_reqs, window_ms = int(cmd[4]), int(cmd[5])
+                        now = int(time.monotonic() * 1000)
+                        with self.lock:
+                            cnt, exp = self.rate.get(key, (0, 0))
+                            if exp <= now:
+                                cnt, exp = 0, now + window_ms
+                            cnt += 1
+                            self.rate[key] = (cnt, exp)
+                            ttl = exp - now
+                        conn.sendall(f":{-ttl}\r\n".encode() if cnt > max_reqs else f":{max_reqs - cnt}\r\n".encode())
+                    else:
+                        assert False, f"unexpected EVAL script: {script!r}"
                 else:
                     conn.sendall(b"-ERR unknown command\r\n")
         except (OSError, EOFError, ssl.SSLError):
