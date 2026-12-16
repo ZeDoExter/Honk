@@ -211,6 +211,12 @@ fn workers_env() -> i32 {
     return honk_fork_env();
 }
 
+// Pre-fork `n` supervised SO_REUSEPORT worker processes (0 = auto CPU count, 1..64).
+// The supervisor runs its event loop and exits cleanly without returning.
+fn supervise(n: i32 = 0) -> i32 {
+    return honk_supervise_workers(n);
+}
+
 // Server on `main`: 1 worker by default, or N SO_REUSEPORT workers via
 // $HONK_WORKERS (or a prior honk::workers() call). Binds $HONK_BIND when set,
 // else dual-stack `::` (see `listen_at` for spec forms).
@@ -251,6 +257,17 @@ fn listen_at_workers<F>(bind_spec: const u8[:], port: i32, n: i32) {
 // Explicit multi-worker variant of listen() (n = 0 for auto CPU count, 1..64).
 fn listen_workers<F>(port: i32, n: i32) {
     honk_fork_workers(n);
+    honk_set_timeouts(30000, 10000);
+    guard honk_worker_init(port) == 0 else { abort("honk_worker_init failed"); }
+    serve() { fd, date =>
+        request_app(fd, date) { app => F(app); };
+    };
+    honk_fork_join();
+}
+
+// Supervised multi-worker variant of listen() (n = 0 for auto CPU count, 1..64).
+fn listen_supervised<F>(port: i32, n: i32 = 0) {
+    honk_supervise_workers(n);
     honk_set_timeouts(30000, 10000);
     guard honk_worker_init(port) == 0 else { abort("honk_worker_init failed"); }
     serve() { fd, date =>

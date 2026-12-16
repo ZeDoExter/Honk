@@ -503,7 +503,7 @@ def build_app(goose_file, out_bin, asan=False):
     shim = os.path.join(HONK_ROOT, "src", "shim")
     rt = os.path.join(HONK_ROOT, "goose_repo", "src", "runtime")
     cc = env.get("CC", shutil.which("gcc") or "cc").split()
-    srcs = [f"{shim}/honk_shim.c", f"{shim}/picohttpparser.c"]
+    srcs = [f"{shim}/honk_shim.c", f"{shim}/honk_supervisor.c", f"{shim}/picohttpparser.c"]
     libs = ["-lm", "-pthread", "-ldl"]
     if uses_sqlite(goose_file):
         srcs.append(f"{shim}/honk_sqlite_shim.c")

@@ -51,6 +51,7 @@
 /* Forward declarations: these are called before their definitions below;
  * GCC 14+ turns implicit declarations into hard errors. */
 int32_t honk_should_stop(void);
+int32_t honk_supervise_workers(int32_t n);
 #define HONK_MAX_EVENTS       256
 #define HONK_MAX_CONNS        4096
 #define HONK_MAX_FD           16384
@@ -168,6 +169,9 @@ static __thread int64_t tls_now_ms = 0;
 static __thread int64_t tls_last_sweep_ms = 0;
 static __thread int32_t tls_worker_id = 0;
 static __thread int32_t tls_should_stop = 0;
+static __thread int tls_counted_ready = 0;
+static __thread int32_t tls_term_draining = 0;
+static __thread int64_t tls_term_deadline_ms = 0;
 
 /* Process-wide async-signal-safe stop flags & pre-epoll fork supervision. */
 static volatile sig_atomic_t g_sigint_count = 0;
@@ -180,6 +184,7 @@ static int32_t g_is_fork_parent = 0;
 static int32_t g_num_children = 0;
 static pid_t g_parent_pid = 0;
 static pid_t g_child_pids[HONK_MAX_WORKERS];
+static int g_ready_pipe_fd = -1;
 
 /* Cross-worker shared-memory atomic metrics and K8s drain state (mmap MAP_SHARED
  * allocated pre-fork, or lazily for single/threaded mode; unmapped on shutdown). */
@@ -197,6 +202,8 @@ typedef struct {
     _Atomic int64_t rejected_conns;
     _Atomic int64_t timed_out_conns;
     _Atomic int64_t workers_count;
+    _Atomic int64_t worker_restarts;
+    _Atomic int64_t workers_ready;
     _Atomic int32_t draining;
     _Atomic int32_t drain_ms;
 } honk_shm_t;
@@ -273,7 +280,7 @@ void honk_set_drain_ms(int32_t ms) {
 }
 
 int32_t honk_is_draining(void) {
-    if (honk_should_stop() != 0) return 1;
+    if (tls_should_stop || g_sigint_count > 0 || g_sigterm_flag != 0) return 1;
     honk_shm_t *shm = atomic_load_explicit(&g_shm_ptr, memory_order_acquire);
     if (shm && atomic_load_explicit(&shm->draining, memory_order_acquire) != 0) return 1;
     return 0;
@@ -542,8 +549,10 @@ static void honk_sig_handler(int sig) {
     } else {
         g_sigterm_flag = 1;
     }
-    honk_shm_t *shm = atomic_load_explicit(&g_shm_ptr, memory_order_acquire);
-    if (shm) atomic_store_explicit(&shm->draining, 1, memory_order_relaxed);
+    if (g_parent_pid == 0) {
+        honk_shm_t *shm = atomic_load_explicit(&g_shm_ptr, memory_order_acquire);
+        if (shm) atomic_store_explicit(&shm->draining, 1, memory_order_relaxed);
+    }
 }
 
 static void install_signal_handlers(void) {
@@ -825,6 +834,7 @@ static int flush_pending_tx(int fd) {
 }
 
 int32_t honk_stream_push(int32_t fd, sl_u8_shim data);
+void honk_stream_close(int32_t fd);
 
 static void sweep_timeouts(void) {
     if (!tls_conns || tls_active_conns <= 0) return;
@@ -919,6 +929,27 @@ static int honk_unix_bind_inner(const char *path) {
     size_t plen = strlen(path);
     if (plen >= sizeof(((struct sockaddr_un *)0)->sun_path)) return -1;
     if (g_unix_listen_fd >= 0 && strcmp(g_unix_path, path) == 0) return 0;
+    const char *inh = getenv("HONK_INHERIT_UNIX_FD");
+    if (inh && inh[0] != '\0') {
+        char *end = NULL;
+        long ifd = strtol(inh, &end, 10);
+        if (end && *end == '\0' && ifd >= 0 && ifd <= INT_MAX) {
+            struct stat ist;
+            if (fstat((int)ifd, &ist) == 0 && S_ISSOCK(ist.st_mode)) {
+                int fl = fcntl((int)ifd, F_GETFD);
+                if (fl >= 0) fcntl((int)ifd, F_SETFD, fl | FD_CLOEXEC);
+                if (g_unix_listen_fd >= 0 && g_unix_listen_fd != (int)ifd) {
+                    close(g_unix_listen_fd);
+                }
+                g_unix_listen_fd = (int)ifd;
+                snprintf(g_unix_path, sizeof(g_unix_path), "%s", path);
+                g_unix_owner_pid = getpid();
+                unsetenv("HONK_INHERIT_UNIX_FD");
+                return 0;
+            }
+        }
+        unsetenv("HONK_INHERIT_UNIX_FD");
+    }
     struct stat st;
     if (lstat(path, &st) == 0) {
         if (!S_ISSOCK(st.st_mode)) return -1;
@@ -1023,6 +1054,8 @@ static int make_tcp_listener(const char *spec, int port) {
 int32_t honk_worker_init(int32_t port) {
     install_signal_handlers();
     tls_should_stop = 0;
+    tls_term_draining = 0;
+    tls_term_deadline_ms = 0;
     /* Multi-worker apps configure limits through the environment (each fork inherits it). */
     const char *mb_env = getenv("HONK_MAX_BODY_SIZE");
     if (mb_env && mb_env[0]) honk_set_max_body_size(strtoll(mb_env, NULL, 10));
@@ -1089,8 +1122,21 @@ int32_t honk_worker_init(int32_t port) {
     update_tls_clock_and_date();
     tls_last_sweep_ms = tls_now_ms;
     atomic_fetch_add_explicit(&g_active_workers, 1, memory_order_acq_rel);
-    if (shm && !g_fork_initialized) {
-        atomic_fetch_add_explicit(&shm->workers_count, 1, memory_order_acq_rel);
+    if (shm) {
+        if (!g_fork_initialized) {
+            atomic_fetch_add_explicit(&shm->workers_count, 1, memory_order_acq_rel);
+        }
+        if (!tls_counted_ready) {
+            atomic_fetch_add_explicit(&shm->workers_ready, 1, memory_order_acq_rel);
+            tls_counted_ready = 1;
+        }
+    }
+    if (g_ready_pipe_fd >= 0) {
+        uint8_t b = 1;
+        ssize_t wr;
+        do { wr = write(g_ready_pipe_fd, &b, 1); } while (wr < 0 && errno == EINTR);
+        close(g_ready_pipe_fd);
+        g_ready_pipe_fd = -1;
     }
     return 0;
 }
@@ -1100,7 +1146,7 @@ static void honk_sd_notify(const char *state);
 void honk_worker_shutdown(void) {
     honk_sd_notify("STOPPING=1\n");
     honk_shm_t *shm_start = atomic_load_explicit(&g_shm_ptr, memory_order_acquire);
-    if (shm_start) {
+    if (shm_start && g_parent_pid == 0) {
         atomic_store_explicit(&shm_start->draining, 1, memory_order_release);
     }
     if (g_is_fork_parent && g_num_children > 0) {
@@ -1120,6 +1166,7 @@ void honk_worker_shutdown(void) {
         if (tls_epfd >= 0) {
             epoll_ctl(tls_epfd, EPOLL_CTL_DEL, tls_listen_fd, NULL);
         }
+        if (tls_listen_fd == g_unix_listen_fd) g_unix_listen_fd = -1;
         close(tls_listen_fd);
         tls_listen_fd = -1;
     }
@@ -1222,8 +1269,14 @@ void honk_worker_shutdown(void) {
         tls_io_hooks->on_shutdown();
     }
     tls_io_hooks = NULL;
-    if (shm_start && !g_fork_initialized) {
-        atomic_fetch_add_explicit(&shm_start->workers_count, -1, memory_order_acq_rel);
+    if (shm_start) {
+        if (!g_fork_initialized) {
+            atomic_fetch_add_explicit(&shm_start->workers_count, -1, memory_order_acq_rel);
+        }
+        if (tls_counted_ready) {
+            atomic_fetch_add_explicit(&shm_start->workers_ready, -1, memory_order_acq_rel);
+            tls_counted_ready = 0;
+        }
     }
     int prev_workers = atomic_fetch_add_explicit(&g_active_workers, -1, memory_order_acq_rel);
     if (prev_workers <= 1) {
@@ -1283,10 +1336,146 @@ static void honk_sd_watchdog(void) {
     }
 }
 
+static void accept_pending_conns(void) {
+    if (tls_listen_fd < 0) return;
+    for (;;) {
+        struct sockaddr_storage caddr;
+        socklen_t clen = sizeof(caddr);
+        int cfd = accept4(tls_listen_fd, (struct sockaddr *)&caddr, &clen, SOCK_NONBLOCK);
+        if (cfd < 0) break;
+
+        /* Requirement F: cleanly reject connections exceeding 4096 cap */
+        if (tls_active_conns >= HONK_MAX_CONNS || cfd >= HONK_MAX_FD) {
+            close(cfd);
+            tls_rejected_conns++;
+            honk_shm_t *shm = atomic_load_explicit(&g_shm_ptr, memory_order_acquire);
+            if (shm) atomic_fetch_add_explicit(&shm->rejected_conns, 1, memory_order_relaxed);
+            continue;
+        }
+
+        int one = 1;
+        setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+
+        if (tls_io_hooks && tls_io_hooks->on_accept(cfd) < 0) {
+            close(cfd);
+            continue;
+        }
+
+        honk_conn_t *c = &tls_conns[cfd];
+        c->fd = cfd;
+        c->active = 1;
+        c->close_after_tx = 0;
+        c->stream_mode = 0;
+        c->stream_closing = 0;
+        c->stream_keepalive_ms = 0;
+        c->stream_last_tx_ms = 0;
+        c->peer_ip_str[0] = '\0';
+        if (caddr.ss_family == AF_INET) {
+            struct sockaddr_in *a4 = (struct sockaddr_in *)&caddr;
+            inet_ntop(AF_INET, &a4->sin_addr, c->peer_ip_str, sizeof(c->peer_ip_str));
+        } else if (caddr.ss_family == AF_INET6) {
+            struct sockaddr_in6 *a6 = (struct sockaddr_in6 *)&caddr;
+            if (IN6_IS_ADDR_V4MAPPED(&a6->sin6_addr)) {
+                /* Backward compat: plain dotted IPv4, never ::ffff:a.b.c.d. */
+                inet_ntop(AF_INET, a6->sin6_addr.s6_addr + 12,
+                          c->peer_ip_str, sizeof(c->peer_ip_str));
+            } else {
+                inet_ntop(AF_INET6, &a6->sin6_addr,
+                          c->peer_ip_str, sizeof(c->peer_ip_str));
+            }
+        } else if (caddr.ss_family == AF_UNIX) {
+            memcpy(c->peer_ip_str, "unix", 5);
+        }
+        c->epoll_events = EPOLLIN | EPOLLRDHUP;
+        c->partial_rx = NULL;
+        c->partial_rx_len = 0;
+        c->partial_rx_cap = 0;
+        c->pending_tx = NULL;
+        c->pending_tx_off = 0;
+        c->pending_tx_len = 0;
+        c->pending_tx_cap = 0;
+        c->sendfile_fd = -1;
+        c->sendfile_off = 0;
+        c->sendfile_remain = 0;
+        c->ws_slot = -1;
+        c->ws_msg = NULL;
+        c->ws_msg_len = 0;
+        c->ws_msg_cap = 0;
+        c->ws_aux = NULL;
+        c->ws_aux_len = 0;
+        c->last_active_ms = tls_now_ms;
+        c->rx_start_ms = 0;
+
+        tls_active_conns++;
+        tls_accepted_total++;
+        {
+            honk_shm_t *shm = atomic_load_explicit(&g_shm_ptr, memory_order_acquire);
+            if (shm) {
+                atomic_fetch_add_explicit(&shm->active_conns, 1, memory_order_relaxed);
+                atomic_fetch_add_explicit(&shm->accepted_total, 1, memory_order_relaxed);
+            }
+        }
+        if (cfd > tls_max_fd_seen) tls_max_fd_seen = cfd;
+
+        struct epoll_event cev;
+        cev.events = c->epoll_events;
+        cev.data.fd = cfd;
+        epoll_ctl(tls_epfd, EPOLL_CTL_ADD, cfd, &cev);
+    }
+}
+
+static void close_active_streams_on_drain(void) {
+    if (!tls_conns || tls_active_conns <= 0) return;
+    for (int fd = 0; fd <= tls_max_fd_seen; fd++) {
+        honk_conn_t *c = &tls_conns[fd];
+        if (c->active && c->stream_mode != 0 && !c->stream_closing) {
+            honk_stream_close(fd);
+        }
+    }
+}
+
+static void begin_sigterm_drain(void) {
+    if (tls_term_draining || g_sigterm_flag == 0 || tls_should_stop || g_sigint_count > 0) return;
+    tls_term_draining = 1;
+    int32_t dms = resolve_drain_ms();
+    tls_term_deadline_ms = monotonic_ms() + (dms > 0 ? (int64_t)dms : 0);
+    if (tls_listen_fd >= 0) {
+        update_tls_clock_and_date();
+        accept_pending_conns();
+        if (tls_epfd >= 0) {
+            epoll_ctl(tls_epfd, EPOLL_CTL_DEL, tls_listen_fd, NULL);
+        }
+        if (tls_listen_fd == g_unix_listen_fd) g_unix_listen_fd = -1;
+        close(tls_listen_fd);
+        tls_listen_fd = -1;
+    }
+    close_active_streams_on_drain();
+}
+
 int32_t honk_wait(int32_t *out_fds, uint8_t *out_date29, int32_t timeout_ms) {
     honk_sd_ready();
     honk_sd_watchdog();
+    if (g_sigterm_flag != 0 && !tls_term_draining && !tls_should_stop && g_sigint_count == 0) {
+        begin_sigterm_drain();
+    }
+    if (tls_term_draining) {
+        close_active_streams_on_drain();
+        int64_t rem = tls_term_deadline_ms - monotonic_ms();
+        if (tls_active_conns <= 0 || rem <= 0) {
+            update_tls_clock_and_date();
+            memcpy(out_date29, tls_date_str, 29);
+            return 0;
+        }
+        if (timeout_ms > (int32_t)rem) timeout_ms = (int32_t)rem;
+        if (timeout_ms > 20) timeout_ms = 20;
+    }
     int nfds = epoll_wait(tls_epfd, tls_events, HONK_MAX_EVENTS, (int)timeout_ms);
+    if (g_sigterm_flag != 0 && !tls_term_draining && !tls_should_stop && g_sigint_count == 0) {
+        begin_sigterm_drain();
+        if (nfds <= 0 && tls_active_conns > 0 && monotonic_ms() < tls_term_deadline_ms) {
+            nfds = epoll_wait(tls_epfd, tls_events, HONK_MAX_EVENTS, 10);
+        }
+    }
     update_tls_clock_and_date();
     memcpy(out_date29, tls_date_str, 29);
 
@@ -1309,91 +1498,7 @@ int32_t honk_wait(int32_t *out_fds, uint8_t *out_date29, int32_t timeout_ms) {
         }
 
         if (fd == tls_listen_fd) {
-            for (;;) {
-                struct sockaddr_storage caddr;
-                socklen_t clen = sizeof(caddr);
-                int cfd = accept4(tls_listen_fd, (struct sockaddr *)&caddr, &clen, SOCK_NONBLOCK);
-                if (cfd < 0) break;
-
-                /* Requirement F: cleanly reject connections exceeding 4096 cap */
-                if (tls_active_conns >= HONK_MAX_CONNS || cfd >= HONK_MAX_FD) {
-                    close(cfd);
-                    tls_rejected_conns++;
-                    honk_shm_t *shm = atomic_load_explicit(&g_shm_ptr, memory_order_acquire);
-                    if (shm) atomic_fetch_add_explicit(&shm->rejected_conns, 1, memory_order_relaxed);
-                    continue;
-                }
-
-                int one = 1;
-                setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-
-                if (tls_io_hooks && tls_io_hooks->on_accept(cfd) < 0) {
-                    close(cfd);
-                    continue;
-                }
-
-                honk_conn_t *c = &tls_conns[cfd];
-                c->fd = cfd;
-                c->active = 1;
-                c->close_after_tx = 0;
-                c->stream_mode = 0;
-                c->stream_closing = 0;
-                c->stream_keepalive_ms = 0;
-                c->stream_last_tx_ms = 0;
-                c->peer_ip_str[0] = '\0';
-                if (caddr.ss_family == AF_INET) {
-                    struct sockaddr_in *a4 = (struct sockaddr_in *)&caddr;
-                    inet_ntop(AF_INET, &a4->sin_addr, c->peer_ip_str, sizeof(c->peer_ip_str));
-                } else if (caddr.ss_family == AF_INET6) {
-                    struct sockaddr_in6 *a6 = (struct sockaddr_in6 *)&caddr;
-                    if (IN6_IS_ADDR_V4MAPPED(&a6->sin6_addr)) {
-                        /* Backward compat: plain dotted IPv4, never ::ffff:a.b.c.d. */
-                        inet_ntop(AF_INET, a6->sin6_addr.s6_addr + 12,
-                                  c->peer_ip_str, sizeof(c->peer_ip_str));
-                    } else {
-                        inet_ntop(AF_INET6, &a6->sin6_addr,
-                                  c->peer_ip_str, sizeof(c->peer_ip_str));
-                    }
-                }
-                else if (caddr.ss_family == AF_UNIX) {
-                    memcpy(c->peer_ip_str, "unix", 5);
-                }
-                c->epoll_events = EPOLLIN | EPOLLRDHUP;
-                c->partial_rx = NULL;
-                c->partial_rx_len = 0;
-                c->partial_rx_cap = 0;
-                c->pending_tx = NULL;
-                c->pending_tx_off = 0;
-                c->pending_tx_len = 0;
-                c->pending_tx_cap = 0;
-                c->sendfile_fd = -1;
-                c->sendfile_off = 0;
-                c->sendfile_remain = 0;
-                c->ws_slot = -1;
-                c->ws_msg = NULL;
-                c->ws_msg_len = 0;
-                c->ws_msg_cap = 0;
-                c->ws_aux = NULL;
-                c->ws_aux_len = 0;
-                c->last_active_ms = tls_now_ms;
-                c->rx_start_ms = 0;
-
-                tls_active_conns++;
-                tls_accepted_total++;
-                {
-                    honk_shm_t *shm = atomic_load_explicit(&g_shm_ptr, memory_order_acquire);
-                    if (shm) {
-                        atomic_fetch_add_explicit(&shm->active_conns, 1, memory_order_relaxed);
-                        atomic_fetch_add_explicit(&shm->accepted_total, 1, memory_order_relaxed);
-                    }
-                }
-                if (cfd > tls_max_fd_seen) tls_max_fd_seen = cfd;
-
-                struct epoll_event cev;
-                cev.events = c->epoll_events;
-                cev.data.fd = cfd;
-                epoll_ctl(tls_epfd, EPOLL_CTL_ADD, cfd, &cev);
-            }
+            accept_pending_conns();
             continue;
         }
 
@@ -2498,7 +2603,14 @@ void honk_request_stop(void) {
 }
 
 int32_t honk_should_stop(void) {
-    return (tls_should_stop || g_sigint_count > 0 || g_sigterm_flag != 0) ? 1 : 0;
+    if (tls_should_stop || g_sigint_count > 0) return 1;
+    if (g_sigterm_flag != 0) {
+        if (tls_term_draining && tls_active_conns > 0 && monotonic_ms() < tls_term_deadline_ms) {
+            return 0;
+        }
+        return 1;
+    }
+    return 0;
 }
 
 static int32_t detect_cpu_count(void) {
@@ -2631,22 +2743,29 @@ int32_t honk_fork_env(void) {
     if (g_fork_initialized) {
         return g_is_fork_parent ? (g_num_children + 1) : 1;
     }
+    const char *sup = getenv("HONK_SUPERVISE");
+    int use_sup = (sup && strcmp(sup, "1") == 0);
     const char *env = getenv("HONK_WORKERS");
-    if (!env || env[0] == '\0') {
-        return honk_fork_workers(1);
+    int32_t n = 1;
+    if (env && env[0] != '\0') {
+        if (strcmp(env, "auto") == 0 || strcmp(env, "0") == 0) {
+            n = 0;
+        } else {
+            char *end = NULL;
+            long v = strtol(env, &end, 10);
+            if (!end || *end != '\0' || v < 1 || v > HONK_MAX_WORKERS) {
+                fprintf(stderr, "honk: invalid HONK_WORKERS='%s' (expected 1..%d or 'auto')\n",
+                        env, HONK_MAX_WORKERS);
+                fflush(stderr);
+                _exit(1);
+            }
+            n = (int32_t)v;
+        }
     }
-    if (strcmp(env, "auto") == 0 || strcmp(env, "0") == 0) {
-        return honk_fork_workers(0);
+    if (use_sup) {
+        return honk_supervise_workers(n);
     }
-    char *end = NULL;
-    long v = strtol(env, &end, 10);
-    if (!end || *end != '\0' || v < 1 || v > HONK_MAX_WORKERS) {
-        fprintf(stderr, "honk: invalid HONK_WORKERS='%s' (expected 1..%d or 'auto')\n",
-                env, HONK_MAX_WORKERS);
-        fflush(stderr);
-        _exit(1);
-    }
-    return honk_fork_workers((int32_t)v);
+    return honk_fork_workers(n);
 }
 
 void honk_fork_join(void) {
@@ -2908,6 +3027,11 @@ int64_t honk_shm_workers_count(void) {
     return w > 0 ? w : 1;
 }
 
+int64_t honk_shm_worker_restarts(void) {
+    honk_shm_t *shm = atomic_load_explicit(&g_shm_ptr, memory_order_acquire);
+    return shm ? atomic_load_explicit(&shm->worker_restarts, memory_order_relaxed) : 0;
+}
+
 void honk_shm_metrics_reset(void) {
     honk_shm_t *shm = atomic_load_explicit(&g_shm_ptr, memory_order_acquire);
     if (!shm) return;
@@ -2924,5 +3048,97 @@ void honk_shm_metrics_reset(void) {
     atomic_store_explicit(&shm->accepted_total, 0, memory_order_relaxed);
     atomic_store_explicit(&shm->rejected_conns, 0, memory_order_relaxed);
     atomic_store_explicit(&shm->timed_out_conns, 0, memory_order_relaxed);
+    atomic_store_explicit(&shm->worker_restarts, 0, memory_order_relaxed);
     atomic_store_explicit(&shm->draining, 0, memory_order_release);
+}
+
+/* Internal non-static hooks for src/shim/honk_supervisor.c. */
+int32_t honk_sup_is_fork_init(void) {
+    if (!g_fork_initialized) return 0;
+    return g_is_fork_parent ? (g_num_children + 1) : 1;
+}
+
+void honk_sup_set_fork_init(int32_t val) {
+    g_fork_initialized = val;
+}
+
+int32_t honk_sup_open_dbs(void) {
+    return (int32_t)atomic_load(&g_open_dbs);
+}
+
+int32_t honk_sup_detect_cpus(void) {
+    return detect_cpu_count();
+}
+
+int32_t honk_sup_prepare_unix(void) {
+    const char *bspec = honk_resolve_bind();
+    if (strncmp(bspec, "unix:", 5) == 0) {
+        return honk_unix_bind_inner(bspec + 5) < 0 ? -1 : 0;
+    }
+    return 0;
+}
+
+int32_t honk_sup_get_unix_fd(void) {
+    return g_unix_listen_fd;
+}
+
+void honk_sup_close_unix(int32_t unlink_path) {
+    if (unlink_path && g_unix_path[0] != '\0' && getpid() == g_unix_owner_pid) {
+        unlink(g_unix_path);
+        g_unix_path[0] = '\0';
+    }
+    if (g_unix_listen_fd >= 0) {
+        close(g_unix_listen_fd);
+        g_unix_listen_fd = -1;
+    }
+}
+
+int32_t honk_sup_shm_init(int32_t n) {
+    honk_shm_t *shm = honk_shm_ensure();
+    if (!shm) return -1;
+    atomic_store_explicit(&shm->workers_count, (int64_t)n, memory_order_release);
+    atomic_store_explicit(&shm->workers_ready, 0, memory_order_release);
+    return 0;
+}
+
+int64_t honk_sup_shm_workers_ready(void) {
+    honk_shm_t *shm = atomic_load_explicit(&g_shm_ptr, memory_order_acquire);
+    return shm ? atomic_load_explicit(&shm->workers_ready, memory_order_acquire) : 0;
+}
+
+void honk_sup_shm_inc_restarts(void) {
+    honk_shm_t *shm = atomic_load_explicit(&g_shm_ptr, memory_order_acquire);
+    if (shm) atomic_fetch_add_explicit(&shm->worker_restarts, 1, memory_order_relaxed);
+}
+
+void honk_sup_shm_set_draining(void) {
+    honk_shm_t *shm = atomic_load_explicit(&g_shm_ptr, memory_order_acquire);
+    if (shm) atomic_store_explicit(&shm->draining, 1, memory_order_release);
+}
+
+int32_t honk_sup_resolve_drain_ms(void) {
+    return resolve_drain_ms();
+}
+
+void honk_sup_shm_unmap(void) {
+    honk_shm_unmap();
+}
+
+void honk_sup_set_worker_env(int32_t worker_id, pid_t parent_pid, int rx_fd,
+                              const int *tx_fds, int32_t n_workers, int ready_fd) {
+    g_fork_initialized = 1;
+    g_is_fork_parent = 0;
+    g_num_children = 0;
+    g_parent_pid = parent_pid;
+    tls_worker_id = worker_id;
+    tls_bus_rx = rx_fd;
+    tls_bus_n = n_workers;
+    for (int32_t w = 0; w < n_workers && w < HONK_MAX_WORKERS; w++) {
+        tls_bus_tx[w] = tx_fds[w];
+    }
+    g_ready_pipe_fd = ready_fd;
+}
+
+void honk_sup_install_worker_signals(void) {
+    install_signal_handlers();
 }

@@ -258,6 +258,7 @@ fn metrics_render(m: Metrics&, out: u8[>..]&, prefix: const u8[:] = "honk") {
     let dcnt = if m.use_shm { honk_shm_dur_count() } else { m.dur_count };
     let aconns = if m.use_shm { honk_shm_active_conns() } else { honk_active_conns() as! i64 };
     let wcnt = if m.use_shm { honk_shm_workers_count() } else { 1 };
+    let wrestarts = if m.use_shm { honk_shm_worker_restarts() } else { 0 };
 
     out.append("# HELP "); out.append(pfx); out.append("_requests_total Total HTTP requests by status class.\n");
     out.append("# TYPE "); out.append(pfx); out.append("_requests_total counter\n");
@@ -299,6 +300,12 @@ fn metrics_render(m: Metrics&, out: u8[>..]&, prefix: const u8[:] = "honk") {
     out.append("# TYPE "); out.append(pfx); out.append("_workers gauge\n");
     out.append(pfx); out.append("_workers ");
     format(out, wcnt);
+    out.push('\n');
+
+    out.append("# HELP "); out.append(pfx); out.append("_worker_restarts_total Total unexpected worker restarts by supervisor.\n");
+    out.append("# TYPE "); out.append(pfx); out.append("_worker_restarts_total counter\n");
+    out.append(pfx); out.append("_worker_restarts_total ");
+    format(out, wrestarts);
     out.push('\n');
 }
 
