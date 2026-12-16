@@ -1355,3 +1355,107 @@ inline fn sse<F>(app: Ctx&) {
     sse_run(ev) { e => F(e); };
     stream_finish(app, ev.closed, bstart);
 }
+
+// --- non-blocking event-driven SSE & chunked HTTP/1.1 streaming ---
+
+inline fn format_sse_frame(out: u8[>..]&, id: const u8[:], event: const u8[:], data: const u8[:]) {
+    if id.len > 0 {
+        out.append("id: ");
+        append_sse_clean_line(out, id);
+        out.push('\n');
+    }
+    if event.len > 0 {
+        out.append("event: ");
+        append_sse_clean_line(out, event);
+        out.push('\n');
+    }
+    append_sse_data_lines(out, data);
+}
+
+// Upgrade the current connection to non-blocking SSE and optionally subscribe to `channel`.
+// Returns the upgraded fd (>= 0) on success, or -1 on error / HEAD / in-memory tester.
+inline fn sse_subscribe(app: Ctx&, channel: const u8[:], keepalive_ms: i32 = 15000) -> i32 {
+    app.set_header("Cache-Control", "no-cache");
+    app.set_header("X-Accel-Buffering", "no");
+    let ok = stream_begin(app, "text/event-stream");
+    if !ok || app.fd < 0 || app.head_only { return -1; }
+    honk_stream_upgrade(app.fd, 2, keepalive_ms);
+    if channel.len > 0 {
+        if honk_stream_join(app.fd, channel) == 0 {
+            honk_stream_close(app.fd);
+            return -1;
+        }
+    }
+    return app.fd;
+}
+
+// Upgrade the current connection to non-blocking chunked HTTP/1.1 streaming and optionally join `channel`.
+// Returns the upgraded fd (>= 0) on success, or -1 on error / HEAD / in-memory tester.
+inline fn stream_open(app: Ctx&, ctype: const u8[:] = "application/octet-stream", channel: const u8[:] = "") -> i32 {
+    let ok = stream_begin(app, ctype);
+    if !ok || app.fd < 0 || app.head_only { return -1; }
+    honk_stream_upgrade(app.fd, 1, 0);
+    if channel.len > 0 {
+        if honk_stream_join(app.fd, channel) == 0 {
+            honk_stream_close(app.fd);
+            return -1;
+        }
+    }
+    return app.fd;
+}
+
+// Push an unnamed SSE event (`data: <line>\n\n`) to a single upgraded fd.
+inline fn sse_send(fd: i32, data: const u8[:]) -> bool {
+    if fd < 0 { return false; }
+    var frame: u8[>..] = [];
+    append_sse_data_lines(frame, data);
+    return honk_stream_push(fd, frame) >= 0;
+}
+
+// Push an SSE event with optional `id:` and `event:` fields to a single upgraded fd.
+inline fn sse_send_event(fd: i32, id: const u8[:], event: const u8[:], data: const u8[:]) -> bool {
+    if fd < 0 { return false; }
+    var frame: u8[>..] = [];
+    format_sse_frame(frame, id, event, data);
+    return honk_stream_push(fd, frame) >= 0;
+}
+
+// Publish an unnamed SSE event to all subscribers of `channel` across all workers.
+inline fn sse_publish(channel: const u8[:], data: const u8[:]) -> i32 {
+    var frame: u8[>..] = [];
+    append_sse_data_lines(frame, data);
+    return honk_stream_publish(channel, frame);
+}
+
+// Publish an SSE event with optional `id:` and `event:` fields across all workers.
+inline fn sse_publish_event(channel: const u8[:], id: const u8[:], event: const u8[:], data: const u8[:]) -> i32 {
+    var frame: u8[>..] = [];
+    format_sse_frame(frame, id, event, data);
+    return honk_stream_publish(channel, frame);
+}
+
+// Push one raw HTTP/1.1 chunk (`<hex>\r\n<data>\r\n`) to an upgraded stream fd.
+inline fn stream_push(fd: i32, data: const u8[:]) -> bool {
+    if fd < 0 { return false; }
+    return honk_stream_push(fd, data) >= 0;
+}
+
+// Publish one raw HTTP/1.1 chunk to all subscribers of `channel` across all workers.
+inline fn stream_publish(channel: const u8[:], data: const u8[:]) -> i32 {
+    return honk_stream_publish(channel, data);
+}
+
+// Gracefully end an upgraded stream/SSE connection (`0\r\n\r\n` + close after tx drain).
+inline fn stream_close(fd: i32) {
+    if fd >= 0 { honk_stream_close(fd); }
+}
+
+// Gracefully end all upgraded stream/SSE connections in `channel` across all workers.
+inline fn stream_close_channel(channel: const u8[:]) {
+    honk_stream_close_channel(channel);
+}
+
+// Return count of active local subscribers in `channel`.
+inline fn stream_subscribers(channel: const u8[:]) -> i32 {
+    return honk_stream_subscribers(channel);
+}

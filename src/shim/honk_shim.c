@@ -104,7 +104,8 @@ typedef struct {
     int fd;
     uint8_t active;
     uint8_t close_after_tx;
-    uint16_t _pad;
+    uint8_t stream_mode;     /* 0=HTTP, 1=async chunked stream, 2=async SSE */
+    uint8_t stream_closing;  /* 1 = 0\r\n\r\n queued, close fd on pending_tx drain */
     char peer_ip_str[46];   /* "127.0.0.1", "::1", "2001:db8::1", or "unix"; "" = unknown */
     uint32_t epoll_events;
     uint8_t *partial_rx;
@@ -116,6 +117,9 @@ typedef struct {
     size_t pending_tx_cap;
     int64_t last_active_ms;
     int64_t rx_start_ms;
+    int32_t stream_keepalive_ms;
+    int32_t _stream_pad;
+    int64_t stream_last_tx_ms;
     /* Static files (sendfile): at most one active sendfile per conn.
      * file_remain > 0 means file_fd is open and owned by this slot. */
     int sendfile_fd;
@@ -298,6 +302,16 @@ static __thread honk_ws_sub_t *tls_ws_subs = NULL;
 static __thread int32_t tls_ws_subs_len = 0;
 static __thread int32_t tls_ws_subs_cap = 0;
 
+typedef struct {
+    int32_t fd;
+    uint16_t channel_len;
+    char channel[HONK_WS_ROOM_MAX];
+} honk_stream_sub_t;
+
+static __thread honk_stream_sub_t *tls_stream_subs = NULL;
+static __thread int32_t tls_stream_subs_len = 0;
+static __thread int32_t tls_stream_subs_cap = 0;
+
 static __thread int tls_bus_rx = -1;
 static __thread int tls_bus_tx[HONK_MAX_WORKERS];
 static __thread int32_t tls_bus_n = 0;
@@ -338,6 +352,22 @@ static void ws_sub_remove_fd(int32_t fd) {
         }
     }
 }
+
+static void stream_sub_remove_fd(int32_t fd) {
+    int32_t i = 0;
+    while (i < tls_stream_subs_len) {
+        if (tls_stream_subs[i].fd == fd) {
+            tls_stream_subs[i] = tls_stream_subs[tls_stream_subs_len - 1];
+            tls_stream_subs_len--;
+        } else {
+            i++;
+        }
+    }
+}
+
+static int32_t stream_fanout_local(const char *channel, uint16_t channel_len,
+                                   const uint8_t *payload, size_t plen);
+static void stream_close_local(const char *channel, uint16_t channel_len);
 
 /* Build one unmasked RFC 6455 server frame and send to all local subscribers
  * in `room` (excluding `exclude_fd` when >= 0). Returns local delivery count. */
@@ -416,8 +446,15 @@ static void ws_bus_drain(void) {
         uint16_t rlen = (uint16_t)(((uint16_t)pkt[0] << 8) | (uint16_t)pkt[1]);
         uint8_t opcode = pkt[2];
         if (rlen == 0 || rlen > HONK_WS_ROOM_MAX || (ssize_t)(3 + rlen) > n) continue;
-        ws_fanout_local((const char *)(pkt + 3), rlen,
-                        pkt + 3 + rlen, (size_t)(n - 3 - rlen), opcode, -1);
+        if (opcode == 0xFE) {
+            stream_fanout_local((const char *)(pkt + 3), rlen,
+                                pkt + 3 + rlen, (size_t)(n - 3 - rlen));
+        } else if (opcode == 0xFD) {
+            stream_close_local((const char *)(pkt + 3), rlen);
+        } else {
+            ws_fanout_local((const char *)(pkt + 3), rlen,
+                            pkt + 3 + rlen, (size_t)(n - 3 - rlen), opcode, -1);
+        }
     }
 }
 
@@ -643,6 +680,10 @@ static void close_conn_fd(int fd) {
 
     c->active = 0;
     c->close_after_tx = 0;
+    c->stream_mode = 0;
+    c->stream_closing = 0;
+    c->stream_keepalive_ms = 0;
+    c->stream_last_tx_ms = 0;
     c->fd = -1;
     c->epoll_events = 0;
     c->last_active_ms = 0;
@@ -660,6 +701,7 @@ static void close_conn_fd(int fd) {
     c->ws_aux_len = 0;
     c->ws_slot = -1;
     if (tls_ws_subs_len > 0) ws_sub_remove_fd(fd);
+    if (tls_stream_subs_len > 0) stream_sub_remove_fd(fd);
     tls_active_conns--;
     honk_shm_t *shm = atomic_load_explicit(&g_shm_ptr, memory_order_acquire);
     if (shm) atomic_fetch_add_explicit(&shm->active_conns, -1, memory_order_relaxed);
@@ -773,7 +815,7 @@ static int flush_pending_tx(int fd) {
         if (r != 0) return r;   /* 1 = armed for EPOLLOUT, -1 = closed */
     }
 
-    if (c->close_after_tx) {
+    if (c->close_after_tx || c->stream_closing) {
         close_conn_fd(fd);
         return -1;
     }
@@ -782,11 +824,35 @@ static int flush_pending_tx(int fd) {
     return 0;
 }
 
+int32_t honk_stream_push(int32_t fd, sl_u8_shim data);
+
 static void sweep_timeouts(void) {
     if (!tls_conns || tls_active_conns <= 0) return;
     for (int fd = 0; fd <= tls_max_fd_seen; fd++) {
         honk_conn_t *c = &tls_conns[fd];
         if (!c->active) continue;
+
+        if (c->stream_mode != 0) {
+            if (!c->stream_closing && c->stream_mode == 2 && c->stream_keepalive_ms > 0) {
+                if (tls_now_ms - c->stream_last_tx_ms >= (int64_t)c->stream_keepalive_ms) {
+                    static const char ka[] = ": keepalive\n\n";
+                    sl_u8_shim ka_sl;
+                    ka_sl.data = (uint8_t *)ka;
+                    ka_sl.len = (int64_t)(sizeof(ka) - 1);
+                    honk_stream_push(fd, ka_sl);
+                }
+                if (c->active) continue;
+            }
+            if (!c->active) continue;
+            if (tls_idle_timeout_ms > 0 &&
+                (tls_now_ms - c->last_active_ms >= (int64_t)tls_idle_timeout_ms)) {
+                tls_timed_out_conns++;
+                honk_shm_t *shm = atomic_load_explicit(&g_shm_ptr, memory_order_acquire);
+                if (shm) atomic_fetch_add_explicit(&shm->timed_out_conns, 1, memory_order_relaxed);
+                close_conn_fd(fd);
+            }
+            continue;
+        }
 
         int timed_out = 0;
         if (tls_idle_timeout_ms > 0 &&
@@ -1063,6 +1129,19 @@ void honk_worker_shutdown(void) {
         for (int fd = 0; fd <= tls_max_fd_seen; fd++) {
             honk_conn_t *c = &tls_conns[fd];
             if (!c->active) continue;
+            if (c->stream_mode != 0 && !c->stream_closing) {
+                c->stream_closing = 1;
+                if (tls_stream_subs_len > 0) stream_sub_remove_fd(fd);
+                if (g_sigint_count < 2) {
+                    static const char eof_chunk[] = "0\r\n\r\n";
+                    sl_u8_shim esl;
+                    esl.data = (uint8_t *)eof_chunk;
+                    esl.len = 5;
+                    if (honk_send(fd, esl) < 0 || !c->active) {
+                        continue;
+                    }
+                }
+            }
             int has_tx = (c->pending_tx && c->pending_tx_off < c->pending_tx_len) ||
                          c->sendfile_remain > 0;
             if (has_tx && g_sigint_count < 2 && tls_epfd >= 0) {
@@ -1125,6 +1204,12 @@ void honk_worker_shutdown(void) {
     }
     tls_ws_subs_len = 0;
     tls_ws_subs_cap = 0;
+    if (tls_stream_subs) {
+        free(tls_stream_subs);
+        tls_stream_subs = NULL;
+    }
+    tls_stream_subs_len = 0;
+    tls_stream_subs_cap = 0;
     if (tls_epfd >= 0) {
         close(tls_epfd);
         tls_epfd = -1;
@@ -1251,6 +1336,10 @@ int32_t honk_wait(int32_t *out_fds, uint8_t *out_date29, int32_t timeout_ms) {
                 c->fd = cfd;
                 c->active = 1;
                 c->close_after_tx = 0;
+                c->stream_mode = 0;
+                c->stream_closing = 0;
+                c->stream_keepalive_ms = 0;
+                c->stream_last_tx_ms = 0;
                 c->peer_ip_str[0] = '\0';
                 if (caddr.ss_family == AF_INET) {
                     struct sockaddr_in *a4 = (struct sockaddr_in *)&caddr;
@@ -1320,6 +1409,34 @@ int32_t honk_wait(int32_t *out_fds, uint8_t *out_date29, int32_t timeout_ms) {
                      tls_conns[fd].sendfile_remain > 0;
         if (ev & EPOLLOUT) {
             if (flush_pending_tx(fd) < 0) continue;
+        }
+
+        if (tls_conns[fd].stream_mode != 0) {
+            if (ev & (EPOLLIN | EPOLLRDHUP | EPOLLHUP)) {
+                uint8_t probe[256];
+                int closed = 0;
+                for (int k = 0; k < 16; k++) {
+                    ssize_t rn = tls_io_hooks
+                        ? tls_io_hooks->on_recv(fd, probe, sizeof(probe))
+                        : recv(fd, probe, sizeof(probe), 0);
+                    if (rn > 0) continue;
+                    if (rn == 0) {
+                        closed = 1;
+                        break;
+                    }
+                    if (errno == EINTR) continue;
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        if (ev & EPOLLHUP) closed = 1;
+                        break;
+                    }
+                    closed = 1;
+                    break;
+                }
+                if (closed) {
+                    close_conn_fd(fd);
+                }
+            }
+            continue;
         }
 
         if ((ev & EPOLLIN) || (tls_io_hooks && (ev & EPOLLOUT) && !had_tx)) {
@@ -1578,6 +1695,221 @@ int64_t honk_ws_aux_get(int32_t fd, gs_rref out) {
         honk_rref_append(out, c->ws_aux, (int64_t)c->ws_aux_len);
     }
     return (int64_t)c->ws_aux_len;
+}
+
+/* --- Non-blocking event-driven SSE & chunked HTTP/1.1 streaming --- */
+
+void honk_stream_upgrade(int32_t fd, int32_t mode, int32_t keepalive_ms) {
+    if (fd < 0 || fd >= HONK_MAX_FD || !tls_conns || !tls_conns[fd].active) return;
+    honk_conn_t *c = &tls_conns[fd];
+    if (c->ws_slot >= 0) return;
+    c->stream_mode = (uint8_t)(mode == 2 ? 2 : (mode == 1 ? 1 : 0));
+    c->stream_closing = 0;
+    c->stream_keepalive_ms = keepalive_ms > 0 ? keepalive_ms : 0;
+    c->stream_last_tx_ms = tls_now_ms;
+    c->last_active_ms = tls_now_ms;
+}
+
+int32_t honk_conn_stream_mode(int32_t fd) {
+    if (fd < 0 || fd >= HONK_MAX_FD || !tls_conns || !tls_conns[fd].active) return 0;
+    return (int32_t)tls_conns[fd].stream_mode;
+}
+
+int32_t honk_stream_join(int32_t fd, sl_u8_shim channel) {
+    if (fd < 0 || fd >= HONK_MAX_FD || !tls_conns || !tls_conns[fd].active ||
+        tls_conns[fd].stream_mode == 0 || tls_conns[fd].stream_closing) {
+        return 0;
+    }
+    if (!channel.data || channel.len <= 0 || channel.len > HONK_WS_ROOM_MAX) return 0;
+    uint16_t clen = (uint16_t)channel.len;
+    for (int32_t i = 0; i < tls_stream_subs_len; i++) {
+        if (tls_stream_subs[i].fd == fd && tls_stream_subs[i].channel_len == clen &&
+            memcmp(tls_stream_subs[i].channel, channel.data, clen) == 0) {
+            return 1;
+        }
+    }
+    if (tls_stream_subs_len >= tls_stream_subs_cap) {
+        int32_t ncap = tls_stream_subs_cap ? tls_stream_subs_cap * 2 : 64;
+        if (ncap > 16384) return 0;
+        honk_stream_sub_t *nb = (honk_stream_sub_t *)realloc(
+            tls_stream_subs, (size_t)ncap * sizeof(honk_stream_sub_t));
+        if (!nb) return 0;
+        tls_stream_subs = nb;
+        tls_stream_subs_cap = ncap;
+    }
+    honk_stream_sub_t *s = &tls_stream_subs[tls_stream_subs_len++];
+    s->fd = fd;
+    s->channel_len = clen;
+    memcpy(s->channel, channel.data, clen);
+    return 1;
+}
+
+void honk_stream_leave(int32_t fd, sl_u8_shim channel) {
+    if (!tls_stream_subs || tls_stream_subs_len <= 0 || !channel.data ||
+        channel.len <= 0 || channel.len > HONK_WS_ROOM_MAX) {
+        return;
+    }
+    uint16_t clen = (uint16_t)channel.len;
+    for (int32_t i = 0; i < tls_stream_subs_len; i++) {
+        if (tls_stream_subs[i].fd == fd && tls_stream_subs[i].channel_len == clen &&
+            memcmp(tls_stream_subs[i].channel, channel.data, clen) == 0) {
+            tls_stream_subs[i] = tls_stream_subs[tls_stream_subs_len - 1];
+            tls_stream_subs_len--;
+            return;
+        }
+    }
+}
+
+int32_t honk_stream_subscribers(sl_u8_shim channel) {
+    if (!tls_stream_subs || tls_stream_subs_len <= 0 || !tls_conns ||
+        !channel.data || channel.len <= 0 || channel.len > HONK_WS_ROOM_MAX) {
+        return 0;
+    }
+    uint16_t clen = (uint16_t)channel.len;
+    int32_t cnt = 0;
+    for (int32_t i = 0; i < tls_stream_subs_len; i++) {
+        honk_stream_sub_t *s = &tls_stream_subs[i];
+        if (s->channel_len == clen && memcmp(s->channel, channel.data, clen) == 0 &&
+            s->fd >= 0 && s->fd < HONK_MAX_FD && tls_conns[s->fd].active &&
+            tls_conns[s->fd].stream_mode != 0 && !tls_conns[s->fd].stream_closing) {
+            cnt++;
+        }
+    }
+    return cnt;
+}
+
+int32_t honk_stream_push(int32_t fd, sl_u8_shim data) {
+    if (fd < 0 || fd >= HONK_MAX_FD || !tls_conns || !tls_conns[fd].active) return -1;
+    honk_conn_t *c = &tls_conns[fd];
+    if (c->stream_mode == 0 || c->stream_closing) return -1;
+    if (data.len < 0 || (!data.data && data.len > 0)) return -1;
+    if (data.len == 0) return 0;
+
+    char hdr[32];
+    int hlen = snprintf(hdr, sizeof(hdr), "%zx\r\n", (size_t)data.len);
+    if (hlen <= 0) return -1;
+
+    size_t total = (size_t)hlen + (size_t)data.len + 2;
+    uint8_t stack_buf[4096];
+    uint8_t *chunk = stack_buf;
+    if (total > sizeof(stack_buf)) {
+        chunk = (uint8_t *)malloc(total);
+        if (!chunk) return -1;
+    }
+    memcpy(chunk, hdr, (size_t)hlen);
+    memcpy(chunk + hlen, data.data, (size_t)data.len);
+    chunk[hlen + data.len] = '\r';
+    chunk[hlen + data.len + 1] = '\n';
+
+    sl_u8_shim slice;
+    slice.data = chunk;
+    slice.len = (int64_t)total;
+    int32_t rc = honk_send(fd, slice);
+    if (chunk != stack_buf) free(chunk);
+    if (rc >= 0 && tls_conns[fd].active) {
+        c->stream_last_tx_ms = tls_now_ms;
+        c->last_active_ms = tls_now_ms;
+    }
+    return rc;
+}
+
+void honk_stream_close(int32_t fd) {
+    if (fd < 0 || fd >= HONK_MAX_FD || !tls_conns || !tls_conns[fd].active) return;
+    honk_conn_t *c = &tls_conns[fd];
+    if (c->stream_mode == 0 || c->stream_closing) return;
+    c->stream_closing = 1;
+    c->close_after_tx = 1;
+    if (tls_stream_subs_len > 0) stream_sub_remove_fd(fd);
+    static const char eof_chunk[] = "0\r\n\r\n";
+    sl_u8_shim slice;
+    slice.data = (uint8_t *)eof_chunk;
+    slice.len = 5;
+    if (honk_send(fd, slice) < 0 || !c->active) return;
+    if (c->pending_tx_len == 0 || c->pending_tx_off >= c->pending_tx_len) {
+        close_conn_fd(fd);
+    }
+}
+
+static int32_t stream_fanout_local(const char *channel, uint16_t channel_len,
+                                   const uint8_t *payload, size_t plen) {
+    if (!tls_stream_subs || tls_stream_subs_len <= 0 || !tls_conns) return 0;
+    int32_t targets[HONK_MAX_CONNS];
+    int32_t ntargets = 0;
+    for (int32_t i = 0; i < tls_stream_subs_len; i++) {
+        honk_stream_sub_t *s = &tls_stream_subs[i];
+        if (s->channel_len == channel_len && memcmp(s->channel, channel, channel_len) == 0) {
+            if (ntargets < HONK_MAX_CONNS) targets[ntargets++] = s->fd;
+        }
+    }
+    if (ntargets == 0) return 0;
+    sl_u8_shim pslice;
+    pslice.data = (uint8_t *)payload;
+    pslice.len = (int64_t)plen;
+    int32_t delivered = 0;
+    for (int32_t i = 0; i < ntargets; i++) {
+        if (honk_stream_push(targets[i], pslice) >= 0) {
+            delivered++;
+        }
+    }
+    return delivered;
+}
+
+static void stream_close_local(const char *channel, uint16_t channel_len) {
+    if (!tls_stream_subs || tls_stream_subs_len <= 0 || !tls_conns) return;
+    int32_t targets[HONK_MAX_CONNS];
+    int32_t ntargets = 0;
+    for (int32_t i = 0; i < tls_stream_subs_len; i++) {
+        honk_stream_sub_t *s = &tls_stream_subs[i];
+        if (s->channel_len == channel_len && memcmp(s->channel, channel, channel_len) == 0) {
+            if (ntargets < HONK_MAX_CONNS) targets[ntargets++] = s->fd;
+        }
+    }
+    for (int32_t i = 0; i < ntargets; i++) {
+        honk_stream_close(targets[i]);
+    }
+}
+
+static void stream_bus_send(const uint8_t *ch, uint16_t clen, uint8_t opcode,
+                            const uint8_t *payload, size_t plen) {
+    if (tls_bus_n <= 1) return;
+    if ((size_t)(3 + clen) + plen > HONK_WS_BUS_MAX_MSG) return;
+    size_t dlen = (size_t)(3 + clen) + plen;
+    uint8_t stack_pkt[4096];
+    uint8_t *pkt = stack_pkt;
+    if (dlen > sizeof(stack_pkt)) {
+        pkt = (uint8_t *)malloc(dlen);
+        if (!pkt) return;
+    }
+    pkt[0] = (uint8_t)((clen >> 8) & 0xffu);
+    pkt[1] = (uint8_t)(clen & 0xffu);
+    pkt[2] = opcode;
+    memcpy(pkt + 3, ch, clen);
+    if (plen > 0) memcpy(pkt + 3 + clen, payload, plen);
+    for (int32_t w = 0; w < tls_bus_n; w++) {
+        int tx = tls_bus_tx[w];
+        if (tx >= 0) {
+            ssize_t rc = send(tx, pkt, dlen, MSG_NOSIGNAL);
+            (void)rc;
+        }
+    }
+    if (pkt != stack_pkt) free(pkt);
+}
+
+int32_t honk_stream_publish(sl_u8_shim channel, sl_u8_shim payload) {
+    if (!channel.data || channel.len <= 0 || channel.len > HONK_WS_ROOM_MAX) return 0;
+    if (payload.len < 0 || (!payload.data && payload.len > 0)) return 0;
+    uint16_t clen = (uint16_t)channel.len;
+    int32_t sent_local = stream_fanout_local((const char *)channel.data, clen,
+                                             payload.data, (size_t)payload.len);
+    stream_bus_send(channel.data, clen, 0xFE, payload.data, (size_t)payload.len);
+    return sent_local;
+}
+
+void honk_stream_close_channel(sl_u8_shim channel) {
+    if (!channel.data || channel.len <= 0 || channel.len > HONK_WS_ROOM_MAX) return;
+    uint16_t clen = (uint16_t)channel.len;
+    stream_close_local((const char *)channel.data, clen);
+    stream_bus_send(channel.data, clen, 0xFD, NULL, 0);
 }
 
 static int parse_strict_content_length(const char *val, size_t len, size_t *out_cl) {
@@ -2406,6 +2738,10 @@ int32_t honk_test_register_fd(int32_t cfd, int32_t with_partial_rx, int32_t forc
         c->fd = cfd;
         c->active = 1;
         c->close_after_tx = 0;
+        c->stream_mode = 0;
+        c->stream_closing = 0;
+        c->stream_keepalive_ms = 0;
+        c->stream_last_tx_ms = 0;
         c->epoll_events = 0;
         c->partial_rx = NULL;
         c->partial_rx_len = 0;

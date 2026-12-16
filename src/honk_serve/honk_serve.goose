@@ -374,6 +374,9 @@ inline fn request<F>(fd: i32, date: const u8[:]) {
         ws_turn(fd, wsi, date) { c => F(c); };
         return;
     }
+    if honk_conn_stream_mode(fd) != 0 {
+        return;
+    }
     var rx_buf: u8[>..] = [];
     let base_top = honk_debug_stack_base(rx_buf);
     let total = honk_conn_read(fd, rx_buf);
@@ -444,6 +447,10 @@ inline fn request<F>(fd: i32, date: const u8[:]) {
                 honk_send(fd, tx_buf);
             }
             cursor += req.consumed;
+            if honk_conn_stream_mode(fd) != 0 {
+                cursor = rx_buf.len as! i32;
+                break;
+            }
             if !ctx.keep_alive {
                 close_conn = true;
                 break;

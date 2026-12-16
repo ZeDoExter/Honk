@@ -80,6 +80,15 @@ extern fn honk_shm_workers_count() -> i64;
 extern fn honk_shm_metrics_reset();
 extern fn honk_is_draining() -> i32;
 extern fn honk_set_drain_ms(ms: i32);
+extern fn honk_stream_upgrade(fd: i32, mode: i32, keepalive_ms: i32);
+extern fn honk_conn_stream_mode(fd: i32) -> i32;
+extern fn honk_stream_join(fd: i32, channel: const u8[:]) -> i32;
+extern fn honk_stream_leave(fd: i32, channel: const u8[:]);
+extern fn honk_stream_subscribers(channel: const u8[:]) -> i32;
+extern fn honk_stream_push(fd: i32, data: const u8[:]) -> i32;
+extern fn honk_stream_close(fd: i32);
+extern fn honk_stream_publish(channel: const u8[:], payload: const u8[:]) -> i32;
+extern fn honk_stream_close_channel(channel: const u8[:]);
 
 
 // Raise/lower the per-request body cap (default 1 MiB, max 64 MiB).
