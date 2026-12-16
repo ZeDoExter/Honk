@@ -136,8 +136,16 @@ fn load_dotenv(path: const u8[:] = ".env", overwrite: bool = false) -> i64, bool
     return loaded, true;
 }
 
-// Finalize unstaged 405/404 responses (respects json_errors() mode).
+// Finalize unstaged 504/405/404 responses (respects json_errors() mode).
 inline fn resolve_unhandled(ctx: Ctx&) {
+    if !ctx.responded && !ctx.sent && honk_deadline_exceeded() != 0 {
+        if ctx.json_err_mode {
+            ctx.json_error(504, "gateway timeout");
+        } else {
+            ctx.text(504, "Gateway Timeout");
+        }
+        return;
+    }
     if !ctx.handled && ctx.path_matched && !ctx.responded {
         if ctx.json_err_mode {
             ctx.json_error(405, "method not allowed");
@@ -171,8 +179,9 @@ inline fn emit_server_timing(ctx: Ctx&) {
     ctx.t0_ns = 0;
 }
 
-// Arm/read the cooperative per-request deadline (0 ms clears it). Outbound
-// helpers should pass `remaining_ms(fallback)` as their timeout.
+// Arm/read the per-request deadline & client-disconnect cancel context
+// (0 ms clears deadline). Outbound I/O in honk_sock_shim.c enforces it at the
+// kernel level; handlers can also poll `app.cancelled()` / `honk::cancelled()`.
 inline fn deadline(ms: i32) {
     honk_deadline_set(ms);
 }
@@ -185,9 +194,34 @@ inline fn deadline_exceeded() -> bool {
     return honk_deadline_exceeded() != 0;
 }
 
-// One request through the App DSL: runs F, resolves 405/404, emits Server-Timing.
+inline fn cancelled() -> bool {
+    return honk_req_cancelled() != 0;
+}
+
+inline fn client_disconnected() -> bool {
+    let fd = honk_req_client_fd();
+    return fd >= 0 && honk_client_disconnected(fd) != 0;
+}
+
+inline fn deadline(app: Ctx&, ms: i32) {
+    honk_deadline_set(ms);
+}
+
+inline fn cancelled(app: Ctx&) -> bool {
+    return honk_req_cancelled() != 0;
+}
+
+inline fn remaining_ms(app: Ctx&, fallback: i32) -> i64 {
+    return honk_deadline_remaining(fallback);
+}
+
+inline fn deadline_exceeded(app: Ctx&) -> bool {
+    return honk_deadline_exceeded() != 0;
+}
+
+// One request through the App DSL: runs F, resolves 504/405/404, emits Server-Timing.
 inline fn app_run<F>(ctx: Ctx&) {
-    honk_deadline_begin();
+    honk_deadline_begin_fd(ctx.fd);
     F(ctx);
     resolve_unhandled(ctx);
     emit_server_timing(ctx);

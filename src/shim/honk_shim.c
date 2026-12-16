@@ -588,12 +588,14 @@ int64_t honk_now_ns(void) {
     return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
 }
 
-/* Per-request deadline (cooperative): the App DSL arms it around each request
- * from $HONK_REQUEST_TIMEOUT_MS, or the app calls honk::deadline(ms) itself.
- * Outbound helpers clamp their timeout with honk::remaining_ms(). It cannot
- * preempt a blocking call, but it stops a handler from starting more work. */
+/* Per-request deadline & client-disconnect cancel context: the App DSL arms
+ * it around each request from $HONK_REQUEST_TIMEOUT_MS and ctx.fd, or the app
+ * calls honk::deadline(ms) / app.deadline(ms). Outbound shims in honk_sock_shim.c
+ * weak-link these symbols to interrupt blocking poll()/connect()/sleep() at
+ * the kernel level on deadline expiry, client disconnect, or SIGTERM. */
 static __thread int64_t t_deadline_ms = 0;
 static __thread int32_t t_request_timeout_ms = -1;
+static __thread int32_t t_active_client_fd = -1;
 
 void honk_set_request_timeout_ms(int32_t ms) {
     t_request_timeout_ms = ms;
@@ -605,8 +607,18 @@ void honk_deadline_begin(void) {
     }
 }
 
+void honk_deadline_begin_fd(int32_t fd) {
+    t_active_client_fd = (fd >= 0 ? fd : -1);
+    if (t_request_timeout_ms > 0) {
+        t_deadline_ms = honk_now_ns() / 1000000 + t_request_timeout_ms;
+    } else {
+        t_deadline_ms = 0;
+    }
+}
+
 void honk_deadline_end(void) {
     t_deadline_ms = 0;
+    t_active_client_fd = -1;
 }
 
 void honk_deadline_set(int32_t ms) {
@@ -622,6 +634,41 @@ int64_t honk_deadline_remaining(int32_t fallback) {
 
 int32_t honk_deadline_exceeded(void) {
     return t_deadline_ms > 0 && honk_now_ns() / 1000000 >= t_deadline_ms;
+}
+
+int64_t honk_req_deadline_ms(void) {
+    return t_deadline_ms > 0 ? t_deadline_ms : 0;
+}
+
+int32_t honk_req_client_fd(void) {
+    return t_active_client_fd;
+}
+
+int32_t honk_client_disconnected(int32_t fd) {
+    if (fd < 0) return 0;
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = POLLIN | POLLRDHUP | POLLHUP | POLLERR;
+    pfd.revents = 0;
+    int rc;
+    do {
+        rc = poll(&pfd, 1, 0);
+    } while (rc < 0 && errno == EINTR);
+    if (rc <= 0) return 0;
+    if (pfd.revents & (POLLRDHUP | POLLHUP | POLLERR | POLLNVAL)) return 1;
+    if ((pfd.revents & POLLIN) && !tls_io_hooks) {
+        uint8_t b = 0;
+        ssize_t n = recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (n == 0) return 1;
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return 1;
+    }
+    return 0;
+}
+
+int32_t honk_req_cancelled(void) {
+    if (honk_deadline_exceeded() || honk_should_stop()) return 1;
+    if (t_active_client_fd >= 0 && honk_client_disconnected(t_active_client_fd)) return 1;
+    return 0;
 }
 
 int64_t honk_unix_sec(void) {

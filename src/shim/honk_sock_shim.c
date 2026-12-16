@@ -46,42 +46,156 @@ int64_t hsock_now_ms(void) {
     return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
 }
 
-int32_t hsock_sleep_ms(int32_t ms) {
-    if (ms <= 0) return 0;
-    struct timespec req, rem;
-    req.tv_sec = (time_t)(ms / 1000);
-    req.tv_nsec = (long)(ms % 1000) * 1000000L;
-    while (nanosleep(&req, &rem) != 0) {
-        if (errno == EINTR) {
-            req = rem;
-            continue;
+/* Weak-linked server request cancel context (0/NULL in standalone client binaries
+ * that do not link honk_shim.c). Optional per-thread override via hsock_set_cancel_ctx. */
+extern int64_t honk_req_deadline_ms(void) __attribute__((weak));
+extern int32_t honk_req_client_fd(void) __attribute__((weak));
+extern int32_t honk_req_cancelled(void) __attribute__((weak));
+extern int32_t honk_should_stop(void) __attribute__((weak));
+
+static __thread int64_t t_hsock_deadline_ms = 0;
+static __thread int32_t t_hsock_client_fd = -1;
+
+void hsock_set_cancel_ctx(int64_t deadline_ms, int32_t client_fd) {
+    t_hsock_deadline_ms = deadline_ms > 0 ? deadline_ms : 0;
+    t_hsock_client_fd = client_fd >= 0 ? client_fd : -1;
+}
+
+static int64_t hsock_active_deadline_ms(void) {
+    int64_t d = t_hsock_deadline_ms;
+    if (honk_req_deadline_ms) {
+        int64_t rd = honk_req_deadline_ms();
+        if (rd > 0 && (d <= 0 || rd < d)) d = rd;
+    }
+    return d;
+}
+
+static int32_t hsock_active_client_fd(void) {
+    if (t_hsock_client_fd >= 0) return t_hsock_client_fd;
+    if (honk_req_client_fd) return honk_req_client_fd();
+    return -1;
+}
+
+static int hsock_is_cancelled(void) {
+    if (honk_should_stop && honk_should_stop()) return 1;
+    if (honk_req_cancelled && honk_req_cancelled()) return 1;
+    if (t_hsock_deadline_ms > 0 && hsock_now_ms() >= t_hsock_deadline_ms) return 1;
+    if (t_hsock_client_fd >= 0) {
+        struct pollfd pfd;
+        pfd.fd = t_hsock_client_fd;
+        pfd.events = POLLIN | POLLRDHUP | POLLHUP | POLLERR;
+        pfd.revents = 0;
+        int rc;
+        do {
+            rc = poll(&pfd, 1, 0);
+        } while (rc < 0 && errno == EINTR);
+        if (rc > 0) {
+            if (pfd.revents & (POLLRDHUP | POLLHUP | POLLERR | POLLNVAL)) return 1;
+            if (pfd.revents & POLLIN) {
+                uint8_t b = 0;
+                ssize_t n = recv(t_hsock_client_fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+                if (n == 0) return 1;
+                if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return 1;
+            }
         }
-        return -1;
     }
     return 0;
 }
 
-static int hsock_wait(int fd, short events, int timeout_ms) {
-    int64_t deadline = timeout_ms > 0 ? hsock_now_ms() + timeout_ms : 0;
+static int64_t hsock_effective_deadline(int timeout_ms) {
+    int64_t d = timeout_ms > 0 ? hsock_now_ms() + (int64_t)timeout_ms : 0;
+    int64_t rd = hsock_active_deadline_ms();
+    if (rd > 0 && (d <= 0 || rd < d)) d = rd;
+    return d;
+}
+
+int32_t hsock_sleep_ms(int32_t ms) {
+    if (hsock_is_cancelled()) return -1;
+    if (ms <= 0) return 0;
+    int64_t deadline = hsock_effective_deadline(ms);
+    int32_t cfd = hsock_active_client_fd();
     for (;;) {
-        int rem = timeout_ms;
-        if (timeout_ms > 0) {
-            int64_t left = deadline - hsock_now_ms();
-            if (left <= 0) return 0;
-            rem = (int)left;
+        if (hsock_is_cancelled()) return -1;
+        int64_t left = deadline - hsock_now_ms();
+        if (left <= 0) {
+            int64_t rd = hsock_active_deadline_ms();
+            return (hsock_is_cancelled() || (rd > 0 && rd == deadline)) ? -1 : 0;
         }
-        struct pollfd pfd;
-        pfd.fd = fd;
-        pfd.events = events;
-        pfd.revents = 0;
-        int rc = poll(&pfd, 1, rem);
+        int rem = left > 2000000000LL ? 2000000000 : (int)left;
+        int rc;
+        if (cfd >= 0) {
+            struct pollfd pfd;
+            pfd.fd = cfd;
+            pfd.events = POLLRDHUP | POLLHUP | POLLERR;
+            pfd.revents = 0;
+            rc = poll(&pfd, 1, rem);
+            if (rc > 0 && (pfd.revents & (POLLRDHUP | POLLHUP | POLLERR | POLLNVAL))) {
+                return -1;
+            }
+        } else {
+            rc = poll(NULL, 0, rem);
+        }
         if (rc < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR) {
+                if (hsock_is_cancelled()) return -1;
+                continue;
+            }
             return -1;
         }
-        if (rc == 0) return 0;
-        if (pfd.revents & POLLNVAL) return -1;
-        return 1;
+        if (rc == 0) {
+            if (hsock_now_ms() < deadline) continue;
+            int64_t rd = hsock_active_deadline_ms();
+            if (hsock_is_cancelled() || (rd > 0 && rd == deadline)) return -1;
+            return 0;
+        }
+    }
+}
+
+static int hsock_wait(int fd, short events, int timeout_ms) {
+    if (hsock_is_cancelled()) return -3;
+    int64_t deadline = hsock_effective_deadline(timeout_ms);
+    int32_t cfd = hsock_active_client_fd();
+    for (;;) {
+        if (hsock_is_cancelled()) return -3;
+        int rem = -1;
+        if (deadline > 0) {
+            int64_t left = deadline - hsock_now_ms();
+            if (left <= 0) {
+                int64_t rd = hsock_active_deadline_ms();
+                return (hsock_is_cancelled() || (rd > 0 && rd == deadline)) ? -3 : 0;
+            }
+            rem = left > 2000000000LL ? 2000000000 : (int)left;
+        }
+        struct pollfd pfds[2];
+        nfds_t nfds = 1;
+        pfds[0].fd = fd;
+        pfds[0].events = events;
+        pfds[0].revents = 0;
+        if (cfd >= 0 && cfd != fd) {
+            pfds[1].fd = cfd;
+            pfds[1].events = POLLRDHUP | POLLHUP | POLLERR;
+            pfds[1].revents = 0;
+            nfds = 2;
+        }
+        int rc = poll(pfds, nfds, rem);
+        if (rc < 0) {
+            if (errno == EINTR) {
+                if (hsock_is_cancelled()) return -3;
+                continue;
+            }
+            return -1;
+        }
+        if (rc == 0) {
+            if (deadline > 0 && hsock_now_ms() < deadline) continue;
+            int64_t rd = hsock_active_deadline_ms();
+            if (hsock_is_cancelled() || (rd > 0 && rd == deadline)) return -3;
+            return 0;
+        }
+        if (nfds == 2 && (pfds[1].revents & (POLLRDHUP | POLLHUP | POLLERR | POLLNVAL))) {
+            return -3;
+        }
+        if (pfds[0].revents & POLLNVAL) return -1;
+        if (pfds[0].revents != 0) return 1;
     }
 }
 
@@ -162,6 +276,7 @@ static void hsock_dns_store(const char *hbuf, struct addrinfo *res) {
 
 static int32_t hsock_try_connect(int family, const struct sockaddr *sa, socklen_t salen,
                                 int32_t port, int timeout_ms) {
+    if (hsock_is_cancelled()) return -1;
     int cfd = socket(family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (cfd < 0) return -1;
     int one = 1;
@@ -185,6 +300,7 @@ static int32_t hsock_try_connect(int family, const struct sockaddr *sa, socklen_
 
 /* Connect TCP (IPv4/IPv6/hostname) with connect timeout_ms. Returns fd >= 0 or -1. */
 int32_t hsock_connect_tcp(sl_u8_sock host, int32_t port, int32_t timeout_ms) {
+    if (hsock_is_cancelled()) return -1;
     if (!host.data || host.len <= 0 || host.len >= 256 || port < 1 || port > 65535) {
         return -1;
     }
@@ -224,6 +340,7 @@ int32_t hsock_connect_tcp(sl_u8_sock host, int32_t port, int32_t timeout_ms) {
 
 /* Connect Unix domain stream socket with timeout_ms. Returns fd >= 0 or -1. */
 int32_t hsock_connect_unix(sl_u8_sock path, int32_t timeout_ms) {
+    if (hsock_is_cancelled()) return -1;
     struct sockaddr_un sa;
     if (!path.data || path.len <= 0 || (size_t)path.len >= sizeof(sa.sun_path)) {
         return -1;
@@ -246,22 +363,27 @@ int32_t hsock_connect_unix(sl_u8_sock path, int32_t timeout_ms) {
 /* Send all bytes in `data` within `timeout_ms`. Returns bytes sent or -1. */
 int64_t hsock_send_all(int32_t fd, sl_u8_sock data, int32_t timeout_ms) {
     if (fd < 0 || (!data.data && data.len > 0) || data.len < 0) return -1;
+    if (hsock_is_cancelled()) return -1;
     if (data.len == 0) return 0;
-    int64_t deadline = timeout_ms > 0 ? hsock_now_ms() + timeout_ms : 0;
+    int64_t deadline = hsock_effective_deadline(timeout_ms);
     int64_t sent = 0;
     while (sent < data.len) {
+        if (hsock_is_cancelled()) return -1;
         ssize_t n = send(fd, data.data + sent, (size_t)(data.len - sent), MSG_NOSIGNAL);
         if (n > 0) {
             sent += (int64_t)n;
             continue;
         }
-        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && errno == EINTR) {
+            if (hsock_is_cancelled()) return -1;
+            continue;
+        }
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            int rem = timeout_ms;
-            if (timeout_ms > 0) {
+            int rem = -1;
+            if (deadline > 0) {
                 int64_t left = deadline - hsock_now_ms();
                 if (left <= 0) return -1;
-                rem = (int)left;
+                rem = left > 2000000000LL ? 2000000000 : (int)left;
             }
             if (hsock_wait(fd, POLLOUT, rem) <= 0) return -1;
             continue;
@@ -272,9 +394,10 @@ int64_t hsock_send_all(int32_t fd, sl_u8_sock data, int32_t timeout_ms) {
 }
 
 /* Receive up to `max_bytes` (capped to 16 KiB per call) into Goose builder `out`.
- * Returns >0 bytes appended, 0 on clean EOF, -2 on timeout, -1 on error. */
+ * Returns >0 bytes appended, 0 on clean EOF, -2 on timeout, -1 on error/cancel. */
 int64_t hsock_recv_some(int32_t fd, gs_rref out, int64_t max_bytes, int32_t timeout_ms) {
     if (fd < 0 || max_bytes <= 0) return -1;
+    if (hsock_is_cancelled()) return -1;
     int wr = hsock_wait(fd, POLLIN, timeout_ms);
     if (wr == 0) return -2;
     if (wr < 0) return -1;
@@ -289,8 +412,11 @@ int64_t hsock_recv_some(int32_t fd, gs_rref out, int64_t max_bytes, int32_t time
             return (int64_t)n;
         }
         if (n == 0) return 0;
-        if (errno == EINTR) continue;
-        if (errno == EAGAIN || errno == EWOULDBLOCK) return -2;
+        if (errno == EINTR) {
+            if (hsock_is_cancelled()) return -1;
+            continue;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return hsock_is_cancelled() ? -1 : -2;
         return -1;
     }
 }
@@ -598,23 +724,25 @@ static int hsock_tls_prepare(int32_t fd, sl_u8_sock host, sl_u8_sock ca_file,
 static int64_t hsock_tls_upgrade_core(int32_t fd, sl_u8_sock host, sl_u8_sock ca_file,
                                       sl_u8_sock client_cert, sl_u8_sock client_key,
                                       int32_t verify_mode, int32_t timeout_ms) {
+    if (hsock_is_cancelled()) { tls_last_err = 3; return 0; }
     void *ctx = NULL;
     void *ssl = NULL;
     if (hsock_tls_prepare(fd, host, ca_file, client_cert, client_key, verify_mode, &ctx, &ssl) != 0) {
         return 0;
     }
 
-    int64_t deadline = timeout_ms > 0 ? hsock_now_ms() + timeout_ms : 0;
+    int64_t deadline = hsock_effective_deadline(timeout_ms);
     for (;;) {
+        if (hsock_is_cancelled()) { tls_last_err = 3; goto fail; }
         int rc = g_cs.SSL_connect(ssl);
         if (rc == 1) break;
         int err = g_cs.SSL_get_error(ssl, rc);
         if (err == HSOCK_SSL_ERROR_WANT_READ || err == HSOCK_SSL_ERROR_WANT_WRITE) {
-            int rem = timeout_ms;
-            if (timeout_ms > 0) {
+            int rem = -1;
+            if (deadline > 0) {
                 int64_t left = deadline - hsock_now_ms();
                 if (left <= 0) { tls_last_err = 3; goto fail; }
-                rem = (int)left;
+                rem = left > 2000000000LL ? 2000000000 : (int)left;
             }
             short ev = (err == HSOCK_SSL_ERROR_WANT_READ) ? POLLIN : POLLOUT;
             if (hsock_wait(fd, ev, rem) <= 0) { tls_last_err = 3; goto fail; }
@@ -678,11 +806,13 @@ int32_t hsock_tls_is_alive(int64_t handle) {
 
 int64_t hsock_tls_send_all(int64_t handle, sl_u8_sock data, int32_t timeout_ms) {
     if (handle == 0 || (!data.data && data.len > 0) || data.len < 0) return -1;
+    if (hsock_is_cancelled()) return -1;
     if (data.len == 0) return 0;
     hsock_tls_t *h = (hsock_tls_t *)(uintptr_t)handle;
-    int64_t deadline = timeout_ms > 0 ? hsock_now_ms() + timeout_ms : 0;
+    int64_t deadline = hsock_effective_deadline(timeout_ms);
     int64_t sent = 0;
     while (sent < data.len) {
+        if (hsock_is_cancelled()) return -1;
         int64_t left_bytes = data.len - sent;
         int chunk = left_bytes > 65536 ? 65536 : (int)left_bytes;
         int rc = g_cs.SSL_write(h->ssl, data.data + sent, chunk);
@@ -692,11 +822,11 @@ int64_t hsock_tls_send_all(int64_t handle, sl_u8_sock data, int32_t timeout_ms) 
         }
         int err = g_cs.SSL_get_error(h->ssl, rc);
         if (err == HSOCK_SSL_ERROR_WANT_WRITE || err == HSOCK_SSL_ERROR_WANT_READ) {
-            int rem = timeout_ms;
-            if (timeout_ms > 0) {
+            int rem = -1;
+            if (deadline > 0) {
                 int64_t left = deadline - hsock_now_ms();
                 if (left <= 0) return -1;
-                rem = (int)left;
+                rem = left > 2000000000LL ? 2000000000 : (int)left;
             }
             short ev = (err == HSOCK_SSL_ERROR_WANT_READ) ? POLLIN : POLLOUT;
             if (hsock_wait(h->fd, ev, rem) <= 0) return -1;
@@ -709,11 +839,13 @@ int64_t hsock_tls_send_all(int64_t handle, sl_u8_sock data, int32_t timeout_ms) 
 
 int64_t hsock_tls_recv_some(int64_t handle, gs_rref out, int64_t max_bytes, int32_t timeout_ms) {
     if (handle == 0 || max_bytes <= 0) return -1;
+    if (hsock_is_cancelled()) return -1;
     hsock_tls_t *h = (hsock_tls_t *)(uintptr_t)handle;
-    int64_t deadline = timeout_ms > 0 ? hsock_now_ms() + timeout_ms : 0;
+    int64_t deadline = hsock_effective_deadline(timeout_ms);
     uint8_t buf[16384];
     int want = max_bytes > (int64_t)sizeof(buf) ? (int)sizeof(buf) : (int)max_bytes;
     for (;;) {
+        if (hsock_is_cancelled()) return -1;
         errno = 0;
         int rc = g_cs.SSL_read(h->ssl, buf, want);
         if (rc > 0) {
@@ -722,11 +854,11 @@ int64_t hsock_tls_recv_some(int64_t handle, gs_rref out, int64_t max_bytes, int3
         }
         int err = g_cs.SSL_get_error(h->ssl, rc);
         if (err == HSOCK_SSL_ERROR_WANT_READ || err == HSOCK_SSL_ERROR_WANT_WRITE) {
-            int rem = timeout_ms;
-            if (timeout_ms > 0) {
+            int rem = -1;
+            if (deadline > 0) {
                 int64_t left = deadline - hsock_now_ms();
-                if (left <= 0) return -2;
-                rem = (int)left;
+                if (left <= 0) return hsock_is_cancelled() ? -1 : -2;
+                rem = left > 2000000000LL ? 2000000000 : (int)left;
             }
             short ev = (err == HSOCK_SSL_ERROR_WANT_READ) ? POLLIN : POLLOUT;
             int wr = hsock_wait(h->fd, ev, rem);
@@ -1422,53 +1554,93 @@ int32_t hsock_batch_run(sl_u8_sock spec, gs_rref out, sl_u8_sock meta_out, int32
 
         if (has_pre_err) {
             hb_set_err_slice(s, s->wire, s->wire_len);
+        } else if (hsock_is_cancelled()) {
+            hb_set_err(s, "request cancelled");
         } else {
             hb_start_connect(s);
         }
     }
 
-    int64_t deadline = timeout_ms > 0 ? hsock_now_ms() + timeout_ms : 0;
+    int64_t deadline = hsock_effective_deadline(timeout_ms);
+    int64_t req_dl = hsock_active_deadline_ms();
+    int32_t cfd = hsock_active_client_fd();
     for (;;) {
-        struct pollfd pfds[HSOCK_BATCH_MAX];
+        struct pollfd pfds[HSOCK_BATCH_MAX + 1];
         int slot_idx[HSOCK_BATCH_MAX];
-        nfds_t nfds = 0;
+        nfds_t slot_nfds = 0;
         for (int i = 0; i < count; i++) {
             if (slots[i].state != HB_DONE && slots[i].state != HB_ERR && slots[i].fd >= 0) {
-                pfds[nfds].fd = slots[i].fd;
-                pfds[nfds].events = slots[i].events;
-                pfds[nfds].revents = 0;
-                slot_idx[nfds] = i;
-                nfds++;
+                pfds[slot_nfds].fd = slots[i].fd;
+                pfds[slot_nfds].events = slots[i].events;
+                pfds[slot_nfds].revents = 0;
+                slot_idx[slot_nfds] = i;
+                slot_nfds++;
             }
         }
-        if (nfds == 0) break;
+        if (slot_nfds == 0) break;
 
-        int rem = timeout_ms;
-        if (timeout_ms > 0) {
+        if (hsock_is_cancelled()) {
+            for (nfds_t j = 0; j < slot_nfds; j++) {
+                hb_set_err(&slots[slot_idx[j]], "request cancelled");
+            }
+            break;
+        }
+
+        int rem = -1;
+        if (deadline > 0) {
             int64_t left = deadline - hsock_now_ms();
             if (left <= 0) {
-                for (nfds_t j = 0; j < nfds; j++) {
-                    hb_set_err(&slots[slot_idx[j]], "batch timeout");
+                const char *msg = (req_dl > 0 && req_dl == deadline) ? "request cancelled" : "batch timeout";
+                for (nfds_t j = 0; j < slot_nfds; j++) {
+                    hb_set_err(&slots[slot_idx[j]], msg);
                 }
                 break;
             }
-            rem = (int)left;
+            rem = left > 2000000000LL ? 2000000000 : (int)left;
         }
-        int rc = poll(pfds, nfds, rem);
+
+        nfds_t total_nfds = slot_nfds;
+        int cfd_pfd_idx = -1;
+        if (cfd >= 0) {
+            cfd_pfd_idx = (int)total_nfds;
+            pfds[total_nfds].fd = cfd;
+            pfds[total_nfds].events = POLLRDHUP | POLLHUP | POLLERR;
+            pfds[total_nfds].revents = 0;
+            total_nfds++;
+        }
+
+        int rc = poll(pfds, total_nfds, rem);
         if (rc < 0) {
-            if (errno == EINTR) continue;
-            for (nfds_t j = 0; j < nfds; j++) {
+            if (errno == EINTR) {
+                if (hsock_is_cancelled()) {
+                    for (nfds_t j = 0; j < slot_nfds; j++) {
+                        hb_set_err(&slots[slot_idx[j]], "request cancelled");
+                    }
+                    break;
+                }
+                continue;
+            }
+            for (nfds_t j = 0; j < slot_nfds; j++) {
                 hb_set_err(&slots[slot_idx[j]], "batch poll failed");
             }
             break;
         }
         if (rc == 0) {
-            for (nfds_t j = 0; j < nfds; j++) {
-                hb_set_err(&slots[slot_idx[j]], "batch timeout");
+            if (deadline > 0 && hsock_now_ms() < deadline) continue;
+            const char *msg = (hsock_is_cancelled() || (req_dl > 0 && req_dl == deadline))
+                ? "request cancelled" : "batch timeout";
+            for (nfds_t j = 0; j < slot_nfds; j++) {
+                hb_set_err(&slots[slot_idx[j]], msg);
             }
             break;
         }
-        for (nfds_t j = 0; j < nfds; j++) {
+        if (cfd_pfd_idx >= 0 && (pfds[cfd_pfd_idx].revents & (POLLRDHUP | POLLHUP | POLLERR | POLLNVAL))) {
+            for (nfds_t j = 0; j < slot_nfds; j++) {
+                hb_set_err(&slots[slot_idx[j]], "request cancelled");
+            }
+            break;
+        }
+        for (nfds_t j = 0; j < slot_nfds; j++) {
             if (pfds[j].revents == 0) continue;
             hsock_batch_slot_t *s = &slots[slot_idx[j]];
             if (pfds[j].revents & POLLNVAL) {
