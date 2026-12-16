@@ -781,6 +781,9 @@ def cmd_test(_args):
         build("test/app_ws_pubsub.goose", "test/app_ws_pubsub"),
         build("test/app_tls.goose", "test/app_tls"),
         build("test/app_fullstack.goose", "test/app_fullstack"),
+        build("test/test_cancel.goose", "test/test_cancel"),
+        build("test/test_supervisor.goose", "test/test_supervisor"),
+        build("test/test_async_stream.goose", "test/test_async_stream"),
         build("examples/quickstart/app.goose", "examples/quickstart/app"),
         build("examples/fullstack_todo/app.goose", "examples/fullstack_todo/app"),
         build("examples/auth_ssr/app.goose", "examples/auth_ssr/app"),
@@ -825,6 +828,12 @@ def cmd_test(_args):
          lambda: suite(["python3", "test/test_ws_pubsub.py", "./test/app_ws_pubsub", "18490", "Release"]))
     gate("native TLS HTTPS/WSS suite (Release)",
          lambda: suite(["python3", "test/test_tls.py", "./test/app_tls", "18495", "Release"]))
+    gate("async SSE + chunked stream suite (Release)",
+         lambda: suite(["python3", "test/test_async_stream.py", "./test/test_async_stream", "18492", "Release"]))
+    gate("kernel cancel + deadline suite (Release)",
+         lambda: suite(["python3", "test/test_cancel.py", "./test/test_cancel", "Release"]))
+    gate("dedicated supervisor suite (Release)",
+         lambda: suite(["python3", "test/test_supervisor.py", "./test/test_supervisor", "18530", "Release"]))
     gate("build: ASan server + unit + helpers + dsl + net + fullstack-test + fullstack", lambda: [
         build_asan("src/server.goose", "src/server_asan"),
         build_asan("test/test_unit_app.goose", "test/test_unit_app_asan"),
@@ -845,6 +854,9 @@ def cmd_test(_args):
         build_asan("test/app_ws_pubsub.goose", "test/app_ws_pubsub_asan"),
         build_asan("test/app_tls.goose", "test/app_tls_asan"),
         build_asan("test/app_fullstack.goose", "test/app_fullstack_asan"),
+        build_asan("test/test_cancel.goose", "test/test_cancel_asan"),
+        build_asan("test/test_supervisor.goose", "test/test_supervisor_asan"),
+        build_asan("test/test_async_stream.goose", "test/test_async_stream_asan"),
         build_asan("examples/fullstack_todo/app.goose", "examples/fullstack_todo/app_asan"),
     ])
     gate("in-memory unit suite (ASan+UBSan+LSan)",
@@ -881,6 +893,12 @@ def cmd_test(_args):
          lambda: suite(["python3", "test/test_ws_pubsub.py", "./test/app_ws_pubsub_asan", "18491", "ASan"]))
     gate("native TLS HTTPS/WSS suite (ASan+UBSan+LSan)",
          lambda: suite(["python3", "test/test_tls.py", "./test/app_tls_asan", "18496", "ASan"]))
+    gate("async SSE + chunked stream suite (ASan+UBSan+LSan)",
+         lambda: suite(["python3", "test/test_async_stream.py", "./test/test_async_stream_asan", "18540", "ASan"]))
+    gate("kernel cancel + deadline suite (ASan+UBSan+LSan)",
+         lambda: suite(["python3", "test/test_cancel.py", "./test/test_cancel_asan", "ASan"]))
+    gate("dedicated supervisor suite (ASan+UBSan+LSan)",
+         lambda: suite(["python3", "test/test_supervisor.py", "./test/test_supervisor_asan", "18535", "ASan"]))
     gate("fullstack suite (Release)",
          lambda: suite(["python3", "test/test_fullstack.py", "./test/app_fullstack", "18440", "Release"]))
     gate("fullstack suite (ASan+UBSan+LSan)",

@@ -27,7 +27,7 @@ COPY --from=goose /honk/app.standalone.c /build/
 COPY --from=goose /honk/src/shim/ /build/shim/
 COPY --from=goose /honk/goose_repo/src/runtime/ /build/rt/
 RUN gcc -O2 -static -s -I/build/shim -I/build/rt \
-      /build/app.standalone.c /build/shim/honk_shim.c /build/shim/picohttpparser.c /build/shim/honk_sqlite_shim.c \
+      /build/app.standalone.c /build/shim/honk_shim.c /build/shim/honk_supervisor.c /build/shim/picohttpparser.c /build/shim/honk_sqlite_shim.c \
       -o /build/auth_ssr -lsqlite3 -lm -lpthread \
  && mkdir -p /rootfs/tmp && chmod 1777 /rootfs/tmp \
  && ls -lh /build/auth_ssr

@@ -32,7 +32,12 @@ helpers compile away completely so minimal binaries stay `~150 KiB`.
 | `honk::listen_at(bind, port) { app => … };` | Explicit bind: `"0.0.0.0"`, `"127.0.0.1"`, `"::"`, `"::1"`, v6 literal, `"v6only:::"`, or `"unix:/path.sock"` (`$HONK_BIND` or `"::"` when using `listen`) |
 | `honk::listen_at_workers(bind, port, n) { app => … };` | Explicit-bind + explicit workers (binds before fork, required for shared unix accept) |
 | `honk::listen_workers(port: i32, n: i32) { app => … };` | Explicit multi-worker `listen` (`0` = `sched_getaffinity` CPU count, `1..64`) |
-| `honk::workers(n: i32) -> i32` / `honk::workers_env() -> i32` | Pre-`db_open()` worker fork (`0` = auto, `1..64`, or `$HONK_WORKERS`) |
+| `honk::listen_supervised(port: i32, n: i32 = 0) { app => … };` | Supervised multi-worker `listen` (dedicated non-serving supervisor: crash respawn, `SIGHUP` reload, `SIGUSR2` upgrade) |
+| `honk::workers(n: i32) -> i32` / `honk::workers_env() -> i32` | Pre-`db_open()` worker fork (`0` = auto, `1..64`, or `$HONK_WORKERS`; respects `$HONK_SUPERVISE=1`) |
+| `honk::supervise(n: i32 = 0) -> i32` | Pre-`db_open()` dedicated worker supervisor (`0` = auto, `1..64`; `SIGHUP` rolling reload, `SIGUSR2` binary upgrade) |
+| `app.deadline(ms: i32)` / `honk::deadline(ms: i32)` | Arm/override per-request deadline (`0` clears; default `$HONK_REQUEST_TIMEOUT_MS`); auto-`504` on expiry if unstaged |
+| `app.remaining_ms(fallback: i32) -> i64` / `honk::remaining_ms(fallback)` | Clamped remaining budget in ms (or `fallback` when no deadline is armed) |
+| `app.deadline_exceeded()` / `app.cancelled()` / `honk::client_disconnected()` | Check deadline expiry, client TCP FIN/RST disconnect, or `SIGTERM` stop (also enforced at kernel `poll`/`connect` level) |
 | `honk::arg_port(default_port: i32) -> i32` | Reads `argv[1]` when in `1..65535`, else `default_port` |
 | `honk::env(name, out) -> val, bool` / `env_or(name, def, out)` / `env_int_or(name, def)` / `env_set(name, val, overwrite = true)` | Read/write process environment variables (`getenv`/`setenv`) |
 | `honk::load_dotenv(path = ".env", overwrite = false) -> count, bool` | Parse `.env` (`#` comments, `export `, `'...'`/`"..."` quotes, `\n`/`\r`/`\t` escapes; existing process env vars take precedence by default) |
@@ -89,8 +94,14 @@ helpers compile away completely so minimal binaries stay `~150 KiB`.
 | `app.require_form(key) { val => … };` | Non-empty form field or `400 {"error":"invalid or missing field: <key>"}` |
 | `app.multipart_file(key) -> Part, bool` / `multipart_part(key)` | Zero-copy RFC 7578 `Part { name, filename, ctype, data, has_file }` (`filename` stripped to basename) |
 | `app.each_part() { part => … } -> bool` | Iterate all parts in a `multipart/form-data` request; `false` if malformed |
-| `app.stream(ctype = "text/plain") { s => s.write(chunk); };` | HTTP/1.1 `Transfer-Encoding: chunked` streaming response (`s.closed` tracks peer disconnect) |
-| `app.sse() { ev => … };` | `text/event-stream` (`ev.send`, `ev.event`, `ev.id_event`, `ev.comment`, `ev.retry`) |
+| `app.stream(ctype = "text/plain") { s => s.write(chunk); };` | Synchronous HTTP/1.1 `Transfer-Encoding: chunked` streaming response (`s.closed` tracks peer disconnect) |
+| `app.sse() { ev => … };` | Synchronous `text/event-stream` (`ev.send`, `ev.event`, `ev.id_event`, `ev.comment`, `ev.retry`) |
+| `app.sse_subscribe(channel, keepalive_ms = 15000) -> i32` | Non-blocking event-driven SSE upgrade; joins `channel` (`""` for unicast), returns fd `>= 0` (or `-1`) and frees the worker loop |
+| `app.stream_open(ctype = "application/octet-stream", channel = "") -> i32` | Non-blocking event-driven chunked HTTP/1.1 upgrade; joins `channel`, returns fd `>= 0` (or `-1`) |
+| `honk::sse_send(fd, data)` / `honk::sse_send_event(fd, id, event, data)` | Push an SSE frame to a single upgraded `fd` (`false` on disconnect/backpressure drop) |
+| `honk::sse_publish(channel, data)` / `honk::sse_publish_event(channel, id, event, data)` | Fan out an SSE frame to all subscribers of `channel` across all workers (`SOCK_DGRAM` bus) |
+| `honk::stream_push(fd, data)` / `honk::stream_publish(channel, data)` | Push one raw HTTP/1.1 chunk (`<hex>\r\n<data>\r\n`) to one `fd` or all subscribers of `channel` across workers |
+| `honk::stream_close(fd)` / `honk::stream_close_channel(channel)` / `honk::stream_subscribers(channel)` | Send `0\r\n\r\n` + close after tx drain (one `fd` or whole `channel` across workers) / local subscriber count |
 
 ## In-memory unit tester (`import honk.src.honk_test.honk_test;`)
 
@@ -270,9 +281,10 @@ helpers compile away completely so minimal binaries stay `~150 KiB`.
 
 | API | Purpose |
 |---|---|
-| `/metrics` counters | Aggregated across workers through shared memory; adds `honk_workers` |
+| `/metrics` counters | Aggregated across workers through shared memory; adds `honk_workers` and `honk_worker_restarts_total` |
 | `app.healthz([path])` | Liveness probe: always `200 {"status":"ok"}` |
 | `app.readyz([path])` / `app.readyz([path]) { dependency_ok }` | Readiness: `503` while draining or when the dependency check fails |
-| `honk::set_drain_ms(ms)` / `$HONK_DRAIN_MS` | Graceful drain window |
+| `honk::set_drain_ms(ms)` / `$HONK_DRAIN_MS` | Graceful drain window (`SIGTERM` / supervisor reload / upgrade) |
+| `$HONK_SUPERVISE` / `$HONK_EXEC_BIN` / `$HONK_REQUEST_TIMEOUT_MS` | `1` enables dedicated supervisor on `listen()`/`workers_env()`; binary path for `SIGUSR2` upgrade; default request timeout in ms |
 | `honk::otel_otlp_span_json(out, service, name, trace_id, span_id[, parent], status, start_ns, end_ns)` | OTLP/HTTP `resourceSpans` JSON |
 | `app.span_log(service, route)` | One-line NDJSON span via `honk_log_line` |

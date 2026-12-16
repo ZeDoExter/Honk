@@ -62,3 +62,9 @@ test/test_nats
 test/test_nats_asan
 test/app_grpc
 test/app_grpc_asan
+test/test_cancel
+test/test_cancel_asan
+test/test_supervisor
+test/test_supervisor_asan
+test/test_async_stream
+test/test_async_stream_asan

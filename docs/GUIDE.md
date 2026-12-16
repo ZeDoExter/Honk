@@ -706,3 +706,64 @@ fn main() {
   `honk_grpc::grpc(app, "/svc.Method") { req => ... }` with `grpc_ok`/`grpc_err`.
 - **NATS**: `nats_connect_url("nats://127.0.0.1:4222", ...)`, `nats_sub` + `nats_next`,
   `nats_request` for request-reply, `nats_js_pub` for JetStream acks.
+
+## Per-request deadlines & client-disconnect cancellation
+
+Set a global default with `$HONK_REQUEST_TIMEOUT_MS` or per-route with
+`app.deadline(ms)`. Outbound clients (`http/`, `redis/`, `postgres/`, `nats/`,
+`HttpBatch`, `RetryCfg`) enforce the active deadline and monitor the client
+socket via `poll()`/`SO_RCVTIMEO` at the kernel level — aborting blocked calls
+immediately on timeout, client disconnect, or `SIGTERM`:
+
+```goose
+honk::listen(18080) { app =>
+    app.json_errors();
+    app.get("/report") {
+        app.deadline(1500);                       // 1.5 s total budget
+        var buf: u8[>..] = [];
+        let r, ok = honk_http::http_get("http://slow-upstream/data", buf);
+        if app.cancelled() {
+            // Either deadline expired (auto-504 if unstaged) or client disconnected
+            return;
+        }
+        if !ok { app.json_error(502, "upstream failed"); }
+        else { app.ok(r.body(buf[..])); }
+    };
+};
+```
+
+## Non-blocking SSE & chunked stream pub/sub
+
+For thousands of idle/long-lived SSE or chunked HTTP/1.1 streams without pinning
+worker loops, upgrade the connection with `app.sse_subscribe(channel)` or
+`app.stream_open(ctype, channel)` and publish from any handler on any worker:
+
+```goose
+honk::listen(18080) { app =>
+    app.get("/events/:room") {
+        let fd = app.sse_subscribe(app.param("room"), 15000); // auto `: keepalive\n\n` every 15s
+        if fd >= 0 {
+            honk::sse_send_event(fd, "0", "hello", "subscribed");
+        }
+    };
+    app.post("/broadcast/:room") {
+        honk::sse_publish_event(app.param("room"), "1", "msg", app.body);
+        app.ok_json();
+    };
+};
+```
+
+## Supervised multi-worker deployment (`SIGHUP` / `SIGUSR2`)
+
+Enable the dedicated non-serving supervisor via `HONK_SUPERVISE=1` (with
+`HONK_WORKERS=auto`) or `honk::listen_supervised(18080, 4)`:
+
+```sh
+HONK_SUPERVISE=1 HONK_WORKERS=4 HONK_DRAIN_MS=5000 ./my-api 18080 &
+kill -HUP $SUP_PID    # rolling worker-by-worker reload (0 dropped requests)
+kill -USR2 $SUP_PID   # zero-downtime binary upgrade (preserves SO_REUSEPORT/Unix fds via SCM_RIGHTS)
+kill -TERM $SUP_PID   # graceful drain + clean exit 0 (zero zombies)
+```
+
+Unexpected worker crashes respawn automatically with exponential backoff
+(`50ms`–`5s`), incrementing `honk_worker_restarts_total` in `/metrics`.
