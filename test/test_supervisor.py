@@ -159,6 +159,15 @@ def test_unix_upgrade(binary, label):
                 if proc.poll() is None:
                     proc.kill()
                     proc.wait()
+                elif new_sup_pid is None:
+                    try:
+                        st, body = req(port, "GET", "/pid")
+                        if st == 200:
+                            cand = pyjson.loads(body).get("ppid")
+                            if cand and cand != proc.pid:
+                                new_sup_pid = cand
+                    except Exception:
+                        pass
                 if new_sup_pid:
                     try:
                         os.kill(new_sup_pid, signal.SIGKILL)
@@ -372,6 +381,15 @@ def main():
                 if proc.poll() is None:
                     proc.kill()
                     proc.wait()
+                elif new_sup_pid is None:
+                    try:
+                        st, body = req(port, "GET", "/pid")
+                        if st == 200:
+                            cand = pyjson.loads(body).get("ppid")
+                            if cand and cand != proc.pid:
+                                new_sup_pid = cand
+                    except Exception:
+                        pass
                 if new_sup_pid:
                     try:
                         os.kill(new_sup_pid, signal.SIGKILL)

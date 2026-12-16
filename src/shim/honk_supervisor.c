@@ -27,6 +27,7 @@
 #include <string.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -55,7 +56,8 @@ void honk_sup_shm_set_draining(void);
 int32_t honk_sup_resolve_drain_ms(void);
 void honk_sup_shm_unmap(void);
 void honk_sup_set_worker_env(int32_t worker_id, pid_t parent_pid, int rx_fd,
-                              const int *tx_fds, int32_t n_workers, int ready_fd);
+                              const int *tx_fds, int32_t n_workers, int ready_fd,
+                              int inherited_listen_fd, int ctl_tx_fd);
 void honk_sup_install_worker_signals(void);
 
 typedef struct {
@@ -74,6 +76,8 @@ typedef struct {
     int32_t n;
     pid_t sup_pid;
     int sfd;
+    int ctl_pair[2];
+    int slot_listen_fd[HONK_SUP_MAX_WORKERS];
     sigset_t sup_mask;
     int bus_pair[HONK_SUP_MAX_WORKERS][2];
     sup_slot_t slots[HONK_SUP_MAX_WORKERS];
@@ -225,6 +229,82 @@ static void reap_children(sup_state_t *sup) {
  *   >0 child PID in supervisor
  *   -1 fork error in supervisor
  */
+static void drain_ctl_fds(sup_state_t *sup) {
+    if (sup->ctl_pair[0] < 0) return;
+    for (;;) {
+        int32_t slot_id = -1;
+        struct iovec iov = { .iov_base = &slot_id, .iov_len = sizeof(slot_id) };
+        union {
+            char buf[CMSG_SPACE(sizeof(int))];
+            struct cmsghdr align;
+        } ctrl;
+        memset(&ctrl, 0, sizeof(ctrl));
+        struct msghdr msg;
+        memset(&msg, 0, sizeof(msg));
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = ctrl.buf;
+        msg.msg_controllen = sizeof(ctrl.buf);
+
+        ssize_t n = recvmsg(sup->ctl_pair[0], &msg, MSG_DONTWAIT);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        int received_fd = -1;
+        for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg != NULL; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+            if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS &&
+                cmsg->cmsg_len == CMSG_LEN(sizeof(int))) {
+                memcpy(&received_fd, CMSG_DATA(cmsg), sizeof(int));
+                break;
+            }
+        }
+        if (received_fd >= 0) {
+            int fl = fcntl(received_fd, F_GETFD);
+            if (fl >= 0) fcntl(received_fd, F_SETFD, fl | FD_CLOEXEC);
+            if (slot_id >= 0 && slot_id < sup->n) {
+                if (sup->slot_listen_fd[slot_id] >= 0 && sup->slot_listen_fd[slot_id] != received_fd) {
+                    close(sup->slot_listen_fd[slot_id]);
+                }
+                sup->slot_listen_fd[slot_id] = received_fd;
+            } else {
+                close(received_fd);
+            }
+        }
+    }
+}
+
+static void adopt_inherited_listen_fds(sup_state_t *sup) {
+    const char *env = getenv("HONK_INHERIT_LISTEN_FDS");
+    if (!env || env[0] == '\0') return;
+    const char *p = env;
+    int32_t idx = 0;
+    while (*p != '\0') {
+        char *end = NULL;
+        long v = strtol(p, &end, 10);
+        if (end == p) break;
+        if (v >= 0 && v <= INT_MAX) {
+            struct stat st;
+            if (fstat((int)v, &st) == 0 && S_ISSOCK(st.st_mode)) {
+                int fl = fcntl((int)v, F_GETFD);
+                if (fl >= 0) fcntl((int)v, F_SETFD, fl | FD_CLOEXEC);
+                if (idx < sup->n) {
+                    sup->slot_listen_fd[idx] = (int)v;
+                } else {
+                    close((int)v);
+                }
+            }
+        }
+        idx++;
+        if (*end == ',') {
+            p = end + 1;
+        } else {
+            break;
+        }
+    }
+    unsetenv("HONK_INHERIT_LISTEN_FDS");
+}
+
 static pid_t spawn_worker(sup_state_t *sup, int32_t slot_idx, int ready_read_fd, int ready_write_fd) {
     fflush(NULL);
     pid_t pid = fork();
@@ -236,8 +316,20 @@ static pid_t spawn_worker(sup_state_t *sup, int32_t slot_idx, int ready_read_fd,
             close(sup->sfd);
             sup->sfd = -1;
         }
+        if (sup->ctl_pair[0] >= 0) {
+            close(sup->ctl_pair[0]);
+            sup->ctl_pair[0] = -1;
+        }
         if (ready_read_fd >= 0) {
             close(ready_read_fd);
+        }
+
+        int inh_fd = sup->slot_listen_fd[slot_idx];
+        for (int32_t w = 0; w < sup->n; w++) {
+            if (w != slot_idx && sup->slot_listen_fd[w] >= 0) {
+                close(sup->slot_listen_fd[w]);
+                sup->slot_listen_fd[w] = -1;
+            }
         }
 
         int rx_fd = sup->bus_pair[slot_idx][0];
@@ -251,7 +343,8 @@ static pid_t spawn_worker(sup_state_t *sup, int32_t slot_idx, int ready_read_fd,
                 tx_fds[w] = -1;
             }
         }
-        honk_sup_set_worker_env(slot_idx, sup->sup_pid, rx_fd, tx_fds, sup->n, ready_write_fd);
+        honk_sup_set_worker_env(slot_idx, sup->sup_pid, rx_fd, tx_fds, sup->n,
+                                ready_write_fd, inh_fd, sup->ctl_pair[1]);
 
         signal(SIGCHLD, SIG_DFL);
         signal(SIGHUP, SIG_DFL);
@@ -282,19 +375,25 @@ static int wait_worker_ready(sup_state_t *sup, pid_t new_pid, int rfd) {
         if (rem <= 0) {
             return 1;
         }
-        struct pollfd pfds[2];
+        struct pollfd pfds[3];
         pfds[0].fd = rfd;
         pfds[0].events = POLLIN;
         pfds[0].revents = 0;
         pfds[1].fd = sup->sfd;
         pfds[1].events = POLLIN;
         pfds[1].revents = 0;
+        pfds[2].fd = sup->ctl_pair[0];
+        pfds[2].events = POLLIN;
+        pfds[2].revents = 0;
 
         int wms = (int)(rem > 50 ? 50 : rem);
-        int pr = poll(pfds, 2, wms);
+        int pr = poll(pfds, sup->ctl_pair[0] >= 0 ? 3 : 2, wms);
         if (pr < 0) {
             if (errno == EINTR) continue;
             return 1;
+        }
+        if (sup->ctl_pair[0] >= 0 && (pfds[2].revents & POLLIN)) {
+            drain_ctl_fds(sup);
         }
         if (pfds[1].revents & POLLIN) {
             struct signalfd_siginfo si;
@@ -340,6 +439,7 @@ static void start_binary_upgrade(sup_state_t *sup) {
             return;
         }
     }
+    drain_ctl_fds(sup);
     sup->upgrade_in_progress = 1;
     fflush(NULL);
     pid_t cpid = fork();
@@ -359,6 +459,23 @@ static void start_binary_upgrade(sup_state_t *sup) {
             char fdbuf[32];
             snprintf(fdbuf, sizeof(fdbuf), "%d", ufd);
             setenv("HONK_INHERIT_UNIX_FD", fdbuf, 1);
+        } else {
+            char lbuf[1024];
+            size_t pos = 0;
+            int has_any = 0;
+            for (int32_t i = 0; i < sup->n; i++) {
+                int lfd = sup->slot_listen_fd[i];
+                if (lfd >= 0) {
+                    int fl = fcntl(lfd, F_GETFD);
+                    if (fl >= 0) fcntl(lfd, F_SETFD, fl & ~FD_CLOEXEC);
+                    has_any = 1;
+                }
+                int w = snprintf(lbuf + pos, sizeof(lbuf) - pos, "%s%d", i == 0 ? "" : ",", lfd);
+                if (w > 0 && pos + (size_t)w < sizeof(lbuf)) pos += (size_t)w;
+            }
+            if (has_any) {
+                setenv("HONK_INHERIT_LISTEN_FDS", lbuf, 1);
+            }
         }
 
         const char *exec_bin = getenv("HONK_EXEC_BIN");
@@ -375,6 +492,7 @@ static void start_binary_upgrade(sup_state_t *sup) {
  */
 static int handle_rolling_reload(sup_state_t *sup) {
     reap_children(sup);
+    drain_ctl_fds(sup);
     for (int32_t i = 0; i < sup->n; i++) {
         if (sup->shutting_down) return 1;
         pid_t old_pid = sup->slots[i].pid;
@@ -502,7 +620,19 @@ static void graceful_shutdown(sup_state_t *sup) {
         close(sup->sfd);
         sup->sfd = -1;
     }
+    if (sup->ctl_pair[0] >= 0) {
+        close(sup->ctl_pair[0]);
+        sup->ctl_pair[0] = -1;
+    }
+    if (sup->ctl_pair[1] >= 0) {
+        close(sup->ctl_pair[1]);
+        sup->ctl_pair[1] = -1;
+    }
     for (int32_t w = 0; w < sup->n; w++) {
+        if (sup->slot_listen_fd[w] >= 0) {
+            close(sup->slot_listen_fd[w]);
+            sup->slot_listen_fd[w] = -1;
+        }
         if (sup->bus_pair[w][0] >= 0) {
             close(sup->bus_pair[w][0]);
             sup->bus_pair[w][0] = -1;
@@ -557,12 +687,20 @@ int32_t honk_supervise_workers(int32_t n) {
     sup.n = n;
     sup.sup_pid = getpid();
     sup.sfd = -1;
+    sup.ctl_pair[0] = -1;
+    sup.ctl_pair[1] = -1;
     for (int32_t w = 0; w < HONK_SUP_MAX_WORKERS; w++) {
         sup.bus_pair[w][0] = -1;
         sup.bus_pair[w][1] = -1;
+        sup.slot_listen_fd[w] = -1;
     }
 
     sup.cmdline = capture_proc_cmdline();
+    adopt_inherited_listen_fds(&sup);
+
+    if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sup.ctl_pair) < 0) {
+        sup.ctl_pair[0] = sup.ctl_pair[1] = -1;
+    }
 
     /* Read and clear HONK_UPGRADE_OLD_PID before spawning workers so workers do not inherit it. */
     pid_t upgrade_old_pid = 0;
@@ -632,27 +770,40 @@ int32_t honk_supervise_workers(int32_t n) {
         while (honk_sup_shm_workers_ready() < (int64_t)n) {
             int64_t rem = dl - sup_now_ms();
             if (rem <= 0) break;
-            struct pollfd pfd = { .fd = sup.sfd, .events = POLLIN, .revents = 0 };
+            struct pollfd pfds[2];
+            pfds[0].fd = sup.sfd;
+            pfds[0].events = POLLIN;
+            pfds[0].revents = 0;
+            pfds[1].fd = sup.ctl_pair[0];
+            pfds[1].events = POLLIN;
+            pfds[1].revents = 0;
             int wms = (int)(rem > 10 ? 10 : rem);
-            int pr = poll(&pfd, 1, wms);
-            if (pr > 0 && (pfd.revents & POLLIN)) {
-                struct signalfd_siginfo si;
-                while (read(sup.sfd, &si, sizeof(si)) == (ssize_t)sizeof(si)) {
-                    if (si.ssi_signo == SIGTERM || si.ssi_signo == SIGINT) {
-                        graceful_shutdown(&sup);
-                    } else if (si.ssi_signo == SIGCHLD) {
-                        reap_children(&sup);
-                    } else if (si.ssi_signo == SIGUSR2) {
-                        sup.pending_usr2 = 1;
+            int pr = poll(pfds, sup.ctl_pair[0] >= 0 ? 2 : 1, wms);
+            if (pr > 0) {
+                if (sup.ctl_pair[0] >= 0 && (pfds[1].revents & POLLIN)) {
+                    drain_ctl_fds(&sup);
+                }
+                if (pfds[0].revents & POLLIN) {
+                    struct signalfd_siginfo si;
+                    while (read(sup.sfd, &si, sizeof(si)) == (ssize_t)sizeof(si)) {
+                        if (si.ssi_signo == SIGTERM || si.ssi_signo == SIGINT) {
+                            graceful_shutdown(&sup);
+                        } else if (si.ssi_signo == SIGCHLD) {
+                            reap_children(&sup);
+                        } else if (si.ssi_signo == SIGUSR2) {
+                            sup.pending_usr2 = 1;
+                        }
                     }
                 }
             }
         }
+        drain_ctl_fds(&sup);
         kill(upgrade_old_pid, SIGTERM);
     }
 
     /* Supervisor event loop (never returns). */
     for (;;) {
+        drain_ctl_fds(&sup);
         if (sup.shutting_down) {
             graceful_shutdown(&sup);
         }
@@ -684,38 +835,49 @@ int32_t honk_supervise_workers(int32_t n) {
             }
         }
 
-        struct pollfd pfd = { .fd = sup.sfd, .events = POLLIN, .revents = 0 };
-        int pr = poll(&pfd, 1, timeout_ms);
+        struct pollfd pfds[2];
+        pfds[0].fd = sup.sfd;
+        pfds[0].events = POLLIN;
+        pfds[0].revents = 0;
+        pfds[1].fd = sup.ctl_pair[0];
+        pfds[1].events = POLLIN;
+        pfds[1].revents = 0;
+        int pr = poll(pfds, sup.ctl_pair[0] >= 0 ? 2 : 1, timeout_ms);
         if (pr < 0) {
             if (errno == EINTR) continue;
             graceful_shutdown(&sup);
         }
-        if (pr > 0 && (pfd.revents & POLLIN)) {
-            struct signalfd_siginfo si;
-            int need_reload = 0;
-            int need_upgrade = 0;
-            while (read(sup.sfd, &si, sizeof(si)) == (ssize_t)sizeof(si)) {
-                uint32_t sig = si.ssi_signo;
-                if (sig == SIGTERM || sig == SIGINT) {
-                    graceful_shutdown(&sup);
-                } else if (sig == SIGCHLD) {
-                    reap_children(&sup);
-                } else if (sig == SIGHUP) {
-                    need_reload = 1;
-                } else if (sig == SIGUSR2) {
-                    need_upgrade = 1;
-                }
+        if (pr > 0) {
+            if (sup.ctl_pair[0] >= 0 && (pfds[1].revents & POLLIN)) {
+                drain_ctl_fds(&sup);
             }
-            if (need_reload) {
-                if (handle_rolling_reload(&sup) == 0) {
-                    return n; /* Reloaded worker child */
+            if (pfds[0].revents & POLLIN) {
+                struct signalfd_siginfo si;
+                int need_reload = 0;
+                int need_upgrade = 0;
+                while (read(sup.sfd, &si, sizeof(si)) == (ssize_t)sizeof(si)) {
+                    uint32_t sig = si.ssi_signo;
+                    if (sig == SIGTERM || sig == SIGINT) {
+                        graceful_shutdown(&sup);
+                    } else if (sig == SIGCHLD) {
+                        reap_children(&sup);
+                    } else if (sig == SIGHUP) {
+                        need_reload = 1;
+                    } else if (sig == SIGUSR2) {
+                        need_upgrade = 1;
+                    }
                 }
-                if (sup.shutting_down) {
-                    graceful_shutdown(&sup);
+                if (need_reload) {
+                    if (handle_rolling_reload(&sup) == 0) {
+                        return n; /* Reloaded worker child */
+                    }
+                    if (sup.shutting_down) {
+                        graceful_shutdown(&sup);
+                    }
                 }
-            }
-            if (need_upgrade) {
-                start_binary_upgrade(&sup);
+                if (need_upgrade) {
+                    start_binary_upgrade(&sup);
+                }
             }
         }
     }

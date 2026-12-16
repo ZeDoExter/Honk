@@ -185,6 +185,8 @@ static int32_t g_num_children = 0;
 static pid_t g_parent_pid = 0;
 static pid_t g_child_pids[HONK_MAX_WORKERS];
 static int g_ready_pipe_fd = -1;
+static int g_inherited_listen_fd = -1;
+static int g_sup_ctl_tx = -1;
 
 /* Cross-worker shared-memory atomic metrics and K8s drain state (mmap MAP_SHARED
  * allocated pre-fork, or lazily for single/threaded mode; unmapped on shutdown). */
@@ -1075,6 +1077,14 @@ int32_t honk_worker_init(int32_t port) {
     const char *spec = honk_resolve_bind();
     int fd = -1;
     if (strncmp(spec, "unix:", 5) == 0) {
+        if (g_inherited_listen_fd >= 0) {
+            close(g_inherited_listen_fd);
+            g_inherited_listen_fd = -1;
+        }
+        if (g_sup_ctl_tx >= 0) {
+            close(g_sup_ctl_tx);
+            g_sup_ctl_tx = -1;
+        }
         if (g_unix_listen_fd < 0) {
             if (g_num_children > 0 || g_parent_pid != 0) {
                 fprintf(stderr, "honk: unix bind requires honk_set_bind() before fork; "
@@ -1090,8 +1100,45 @@ int32_t honk_worker_init(int32_t port) {
         }
         fd = g_unix_listen_fd;
     } else {
-        fd = make_tcp_listener(spec, (int)port);
-        if (fd < 0) return -1;
+        if (g_inherited_listen_fd >= 0) {
+            fd = g_inherited_listen_fd;
+            g_inherited_listen_fd = -1;
+        } else {
+            fd = make_tcp_listener(spec, (int)port);
+            if (fd < 0) {
+                if (g_sup_ctl_tx >= 0) {
+                    close(g_sup_ctl_tx);
+                    g_sup_ctl_tx = -1;
+                }
+                return -1;
+            }
+            if (g_sup_ctl_tx >= 0) {
+                int32_t slot_msg = tls_worker_id;
+                struct iovec iov = { .iov_base = &slot_msg, .iov_len = sizeof(slot_msg) };
+                union {
+                    char buf[CMSG_SPACE(sizeof(int))];
+                    struct cmsghdr align;
+                } ctrl;
+                memset(&ctrl, 0, sizeof(ctrl));
+                struct msghdr msg;
+                memset(&msg, 0, sizeof(msg));
+                msg.msg_iov = &iov;
+                msg.msg_iovlen = 1;
+                msg.msg_control = ctrl.buf;
+                msg.msg_controllen = sizeof(ctrl.buf);
+                struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+                cmsg->cmsg_level = SOL_SOCKET;
+                cmsg->cmsg_type = SCM_RIGHTS;
+                cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+                memcpy(CMSG_DATA(cmsg), &fd, sizeof(int));
+                ssize_t sr;
+                do { sr = sendmsg(g_sup_ctl_tx, &msg, MSG_NOSIGNAL); } while (sr < 0 && errno == EINTR);
+            }
+        }
+        if (g_sup_ctl_tx >= 0) {
+            close(g_sup_ctl_tx);
+            g_sup_ctl_tx = -1;
+        }
     }
 
     int epfd = epoll_create1(0);
@@ -1440,8 +1487,6 @@ static void begin_sigterm_drain(void) {
     int32_t dms = resolve_drain_ms();
     tls_term_deadline_ms = monotonic_ms() + (dms > 0 ? (int64_t)dms : 0);
     if (tls_listen_fd >= 0) {
-        update_tls_clock_and_date();
-        accept_pending_conns();
         if (tls_epfd >= 0) {
             epoll_ctl(tls_epfd, EPOLL_CTL_DEL, tls_listen_fd, NULL);
         }
@@ -3125,7 +3170,8 @@ void honk_sup_shm_unmap(void) {
 }
 
 void honk_sup_set_worker_env(int32_t worker_id, pid_t parent_pid, int rx_fd,
-                              const int *tx_fds, int32_t n_workers, int ready_fd) {
+                              const int *tx_fds, int32_t n_workers, int ready_fd,
+                              int inherited_listen_fd, int ctl_tx_fd) {
     g_fork_initialized = 1;
     g_is_fork_parent = 0;
     g_num_children = 0;
@@ -3137,6 +3183,8 @@ void honk_sup_set_worker_env(int32_t worker_id, pid_t parent_pid, int rx_fd,
         tls_bus_tx[w] = tx_fds[w];
     }
     g_ready_pipe_fd = ready_fd;
+    g_inherited_listen_fd = inherited_listen_fd;
+    g_sup_ctl_tx = ctl_tx_fd;
 }
 
 void honk_sup_install_worker_signals(void) {
