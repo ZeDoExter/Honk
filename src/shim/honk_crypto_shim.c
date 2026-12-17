@@ -1,22 +1,26 @@
-/* honk_crypto_shim.c -- opt-in asymmetric JWT signature verification (RS256, ES256, EdDSA).
+/* honk_crypto_shim.c -- opt-in asymmetric JWT verification (RS256, ES256, EdDSA)
+ * and authenticated encryption (AES-256-GCM AEAD).
  *
  * Zero compile-time libssl-dev / libcrypto-dev dependency and zero linkage for
- * apps that never import `jwks/`. Loads OpenSSL 3.x (fallback 1.1) via lazy
- * runtime dlopen("libcrypto.so.3") + dlsym().
+ * apps that never import `jwks/` or `crypto/`. Loads OpenSSL 3.x (fallback 1.1)
+ * via lazy runtime dlopen("libcrypto.so.3") + dlsym().
  *
- * All temporary DER buffers live on the C stack (zero heap allocations in
- * Honk code), and every OpenSSL object (BIO, EVP_PKEY, EVP_MD_CTX) is freed
- * on every path so ASan+UBSan+LSan stays completely clean.
+ * Stack / memory discipline:
+ *  - All gs_rref access goes strictly through `honk_rref.h`.
+ *  - Every OpenSSL object (BIO, EVP_PKEY, EVP_MD_CTX, EVP_CIPHER_CTX) is freed
+ *    on every path so ASan+UBSan+LSan stays completely clean.
  */
 
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
 
+#include "honk_rref.h"
 #include <dlfcn.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #pragma pack(push, 1)
@@ -35,6 +39,11 @@ typedef struct {
 #define HCRYPTO_NID_EC_PUBLIC_KEY  408
 #define HCRYPTO_NID_ED25519        1087
 
+/* Frozen OpenSSL EVP AEAD ctrl opcodes (<openssl/evp.h>). */
+#define HCRYPTO_EVP_CTRL_AEAD_SET_IVLEN 0x9
+#define HCRYPTO_EVP_CTRL_AEAD_GET_TAG   0x10
+#define HCRYPTO_EVP_CTRL_AEAD_SET_TAG   0x11
+
 typedef int (*hcrypto_pw_cb_t)(char *buf, int size, int rwflag, void *u);
 typedef void *(*fn_d2i_pubkey_t)(void **a, const unsigned char **pp, long length);
 typedef void *(*fn_bio_new_mem_buf_t)(const void *buf, int len);
@@ -49,6 +58,20 @@ typedef int (*fn_evp_digest_verify_init_t)(void *ctx, void **pctx, const void *t
 typedef int (*fn_evp_digest_verify_t)(void *ctx, const unsigned char *sigret, size_t siglen,
                                       const unsigned char *tbs, size_t tbslen);
 typedef int (*fn_evp_pkey_base_id_t)(const void *pkey);
+typedef void *(*fn_evp_cipher_ctx_new_t)(void);
+typedef void (*fn_evp_cipher_ctx_free_t)(void *ctx);
+typedef int (*fn_evp_cipher_ctx_ctrl_t)(void *ctx, int type, int arg, void *ptr);
+typedef const void *(*fn_evp_aes_256_gcm_t)(void);
+typedef int (*fn_evp_encrypt_init_ex_t)(void *ctx, const void *cipher, void *impl,
+                                        const unsigned char *key, const unsigned char *iv);
+typedef int (*fn_evp_encrypt_update_t)(void *ctx, unsigned char *out, int *outl,
+                                       const unsigned char *in, int inl);
+typedef int (*fn_evp_encrypt_final_ex_t)(void *ctx, unsigned char *out, int *outl);
+typedef int (*fn_evp_decrypt_init_ex_t)(void *ctx, const void *cipher, void *impl,
+                                        const unsigned char *key, const unsigned char *iv);
+typedef int (*fn_evp_decrypt_update_t)(void *ctx, unsigned char *out, int *outl,
+                                       const unsigned char *in, int inl);
+typedef int (*fn_evp_decrypt_final_ex_t)(void *ctx, unsigned char *out, int *outl);
 
 static pthread_mutex_t g_crypto_mu = PTHREAD_MUTEX_INITIALIZER;
 
@@ -67,6 +90,16 @@ static struct {
     fn_evp_digest_verify_init_t EVP_DigestVerifyInit;
     fn_evp_digest_verify_t EVP_DigestVerify;
     fn_evp_pkey_base_id_t EVP_PKEY_base_id_fn;
+    fn_evp_cipher_ctx_new_t EVP_CIPHER_CTX_new;
+    fn_evp_cipher_ctx_free_t EVP_CIPHER_CTX_free;
+    fn_evp_cipher_ctx_ctrl_t EVP_CIPHER_CTX_ctrl;
+    fn_evp_aes_256_gcm_t EVP_aes_256_gcm;
+    fn_evp_encrypt_init_ex_t EVP_EncryptInit_ex;
+    fn_evp_encrypt_update_t EVP_EncryptUpdate;
+    fn_evp_encrypt_final_ex_t EVP_EncryptFinal_ex;
+    fn_evp_decrypt_init_ex_t EVP_DecryptInit_ex;
+    fn_evp_decrypt_update_t EVP_DecryptUpdate;
+    fn_evp_decrypt_final_ex_t EVP_DecryptFinal_ex;
 } g_crypto;
 
 static int no_pw_cb(char *buf, int size, int rwflag, void *u) {
@@ -124,6 +157,16 @@ static int load_libcrypto(void) {
     LOAD_REQ(EVP_sha256, "EVP_sha256");
     LOAD_REQ(EVP_DigestVerifyInit, "EVP_DigestVerifyInit");
     LOAD_REQ(EVP_DigestVerify, "EVP_DigestVerify");
+    LOAD_REQ(EVP_CIPHER_CTX_new, "EVP_CIPHER_CTX_new");
+    LOAD_REQ(EVP_CIPHER_CTX_free, "EVP_CIPHER_CTX_free");
+    LOAD_REQ(EVP_CIPHER_CTX_ctrl, "EVP_CIPHER_CTX_ctrl");
+    LOAD_REQ(EVP_aes_256_gcm, "EVP_aes_256_gcm");
+    LOAD_REQ(EVP_EncryptInit_ex, "EVP_EncryptInit_ex");
+    LOAD_REQ(EVP_EncryptUpdate, "EVP_EncryptUpdate");
+    LOAD_REQ(EVP_EncryptFinal_ex, "EVP_EncryptFinal_ex");
+    LOAD_REQ(EVP_DecryptInit_ex, "EVP_DecryptInit_ex");
+    LOAD_REQ(EVP_DecryptUpdate, "EVP_DecryptUpdate");
+    LOAD_REQ(EVP_DecryptFinal_ex, "EVP_DecryptFinal_ex");
 
 #undef LOAD_REQ
 
@@ -413,4 +456,168 @@ int32_t hcrypto_verify_jwk_ed25519(sl_u8_crypto x_bytes, sl_u8_crypto msg, sl_u8
     int ok = verify_with_pkey(HCRYPTO_ALG_EDDSA, pkey, msg, sig64.data, 64);
     g_crypto.EVP_PKEY_free(pkey);
     return ok ? 1 : 0;
+}
+
+static void hcrypto_memzero(void *p, size_t n) {
+    volatile uint8_t *vp = (volatile uint8_t *)p;
+    for (size_t i = 0; i < n; i++) {
+        vp[i] = 0;
+    }
+}
+
+/* Seal plaintext with AES-256-GCM (32-byte key, 12-byte nonce, optional AAD).
+ * Appends [nonce12][ciphertext][tag16] into `out` via honk_rref_append ONLY on success.
+ * Returns 1 on success, 0 on failure. */
+int32_t hcrypto_aes256_gcm_seal(sl_u8_crypto key32, sl_u8_crypto nonce12,
+                                sl_u8_crypto plaintext, sl_u8_crypto aad, gs_rref out) {
+    if (load_libcrypto() != 0) return 0;
+    if (!key32.data || key32.len != 32) return 0;
+    if (!nonce12.data || nonce12.len != 12) return 0;
+    if (plaintext.len < 0 || plaintext.len > 0x3fffffff) return 0;
+    if (plaintext.len > 0 && !plaintext.data) return 0;
+    if (aad.len < 0 || aad.len > 0x3fffffff) return 0;
+    if (aad.len > 0 && !aad.data) return 0;
+    if (!honk_rref_invariant_ok(out)) return 0;
+
+    const void *cipher = g_crypto.EVP_aes_256_gcm();
+    if (!cipher) return 0;
+    void *ctx = g_crypto.EVP_CIPHER_CTX_new();
+    if (!ctx) return 0;
+
+    uint8_t stack_buf[4096];
+    uint8_t *heap_buf = NULL;
+    uint8_t *ct_buf = stack_buf;
+    if (plaintext.len > (int64_t)sizeof(stack_buf)) {
+        heap_buf = (uint8_t *)malloc((size_t)plaintext.len);
+        if (!heap_buf) {
+            g_crypto.EVP_CIPHER_CTX_free(ctx);
+            return 0;
+        }
+        ct_buf = heap_buf;
+    }
+
+    int ok = 0;
+    int ct_len = 0;
+    int final_len = 0;
+    uint8_t tag[16];
+
+    if (g_crypto.EVP_EncryptInit_ex(ctx, cipher, NULL, NULL, NULL) != 1) goto cleanup;
+    if (g_crypto.EVP_CIPHER_CTX_ctrl(ctx, HCRYPTO_EVP_CTRL_AEAD_SET_IVLEN, 12, NULL) != 1) goto cleanup;
+    if (g_crypto.EVP_EncryptInit_ex(ctx, NULL, NULL,
+                                    (const unsigned char *)key32.data,
+                                    (const unsigned char *)nonce12.data) != 1) goto cleanup;
+
+    if (aad.len > 0) {
+        int aad_outl = 0;
+        if (g_crypto.EVP_EncryptUpdate(ctx, NULL, &aad_outl,
+                                       (const unsigned char *)aad.data, (int)aad.len) != 1) {
+            goto cleanup;
+        }
+    }
+
+    if (plaintext.len > 0) {
+        if (g_crypto.EVP_EncryptUpdate(ctx, ct_buf, &ct_len,
+                                       (const unsigned char *)plaintext.data,
+                                       (int)plaintext.len) != 1) {
+            goto cleanup;
+        }
+        if (ct_len < 0 || (int64_t)ct_len > plaintext.len) goto cleanup;
+    }
+
+    if (g_crypto.EVP_EncryptFinal_ex(ctx, ct_buf + ct_len, &final_len) != 1) goto cleanup;
+    if (final_len < 0 || (int64_t)ct_len + (int64_t)final_len != plaintext.len) goto cleanup;
+    if (g_crypto.EVP_CIPHER_CTX_ctrl(ctx, HCRYPTO_EVP_CTRL_AEAD_GET_TAG, 16, tag) != 1) goto cleanup;
+
+    honk_rref_append(out, nonce12.data, 12);
+    if (plaintext.len > 0) {
+        honk_rref_append(out, ct_buf, plaintext.len);
+    }
+    honk_rref_append(out, tag, 16);
+    ok = 1;
+
+cleanup:
+    if (heap_buf) free(heap_buf);
+    g_crypto.EVP_CIPHER_CTX_free(ctx);
+    return ok;
+}
+
+/* Open and authenticate [nonce12][ciphertext][tag16] with AES-256-GCM.
+ * Decrypts into a temporary buffer and calls honk_rref_append ONLY AFTER
+ * EVP_DecryptFinal_ex == 1, preserving caller's pre-existing `out` prefix and
+ * never exposing unauthenticated plaintext on tag failure.
+ * Returns 1 on success, 0 on failure. */
+int32_t hcrypto_aes256_gcm_open(sl_u8_crypto key32, sl_u8_crypto sealed,
+                                sl_u8_crypto aad, gs_rref out) {
+    if (load_libcrypto() != 0) return 0;
+    if (!key32.data || key32.len != 32) return 0;
+    if (!sealed.data || sealed.len < 28 || sealed.len > 0x3fffffff) return 0;
+    if (aad.len < 0 || aad.len > 0x3fffffff) return 0;
+    if (aad.len > 0 && !aad.data) return 0;
+    if (!honk_rref_invariant_ok(out)) return 0;
+
+    const void *cipher = g_crypto.EVP_aes_256_gcm();
+    if (!cipher) return 0;
+    void *ctx = g_crypto.EVP_CIPHER_CTX_new();
+    if (!ctx) return 0;
+
+    const uint8_t *nonce = sealed.data;
+    int64_t ct_len = sealed.len - 28;
+    const uint8_t *ct = sealed.data + 12;
+    uint8_t tag[16];
+    memcpy(tag, sealed.data + 12 + ct_len, 16);
+
+    uint8_t stack_buf[4096];
+    uint8_t *heap_buf = NULL;
+    uint8_t *pt_buf = stack_buf;
+    if (ct_len > (int64_t)sizeof(stack_buf)) {
+        heap_buf = (uint8_t *)malloc((size_t)ct_len);
+        if (!heap_buf) {
+            g_crypto.EVP_CIPHER_CTX_free(ctx);
+            return 0;
+        }
+        pt_buf = heap_buf;
+    }
+
+    int ok = 0;
+    int dec_len = 0;
+    int final_len = 0;
+
+    if (g_crypto.EVP_DecryptInit_ex(ctx, cipher, NULL, NULL, NULL) != 1) goto cleanup;
+    if (g_crypto.EVP_CIPHER_CTX_ctrl(ctx, HCRYPTO_EVP_CTRL_AEAD_SET_IVLEN, 12, NULL) != 1) goto cleanup;
+    if (g_crypto.EVP_DecryptInit_ex(ctx, NULL, NULL,
+                                    (const unsigned char *)key32.data,
+                                    (const unsigned char *)nonce) != 1) goto cleanup;
+
+    if (aad.len > 0) {
+        int aad_outl = 0;
+        if (g_crypto.EVP_DecryptUpdate(ctx, NULL, &aad_outl,
+                                       (const unsigned char *)aad.data, (int)aad.len) != 1) {
+            goto cleanup;
+        }
+    }
+
+    if (ct_len > 0) {
+        if (g_crypto.EVP_DecryptUpdate(ctx, pt_buf, &dec_len,
+                                       (const unsigned char *)ct, (int)ct_len) != 1) {
+            goto cleanup;
+        }
+        if (dec_len < 0 || (int64_t)dec_len > ct_len) goto cleanup;
+    }
+
+    if (g_crypto.EVP_CIPHER_CTX_ctrl(ctx, HCRYPTO_EVP_CTRL_AEAD_SET_TAG, 16, tag) != 1) goto cleanup;
+    if (g_crypto.EVP_DecryptFinal_ex(ctx, pt_buf + dec_len, &final_len) != 1) goto cleanup;
+    if (final_len < 0 || (int64_t)dec_len + (int64_t)final_len != ct_len) goto cleanup;
+
+    if (ct_len > 0) {
+        honk_rref_append(out, pt_buf, ct_len);
+    }
+    ok = 1;
+
+cleanup:
+    if (ct_len > 0) {
+        hcrypto_memzero(pt_buf, (size_t)ct_len);
+    }
+    if (heap_buf) free(heap_buf);
+    g_crypto.EVP_CIPHER_CTX_free(ctx);
+    return ok;
 }
