@@ -451,7 +451,7 @@ def uses_sock(goose_file):
     try:
         with open(goose_file) as f:
             txt = f.read()
-            return "honk_redis" in txt or "honk_pg" in txt or "honk_http" in txt
+            return "honk_redis" in txt or "honk_pg" in txt or "honk_http" in txt or "honk_s3" in txt
     except OSError:
         return False
 

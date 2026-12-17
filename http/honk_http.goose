@@ -16,6 +16,7 @@
 namespace honk_http;
 
 import std;
+import os;
 
 extern fn hsock_connect_tcp(host: const u8[:], port: i32, timeout_ms: i32) -> i32;
 extern fn hsock_connect_unix(path: const u8[:], timeout_ms: i32) -> i32;
@@ -1616,4 +1617,126 @@ fn cb_record_fail(cb: CircuitBreaker&) {
             cb.opened_at_ms = hsock_now_ms();
         }
     }
+}
+
+// --- Outbound Multipart Form-Data Builder (RFC 7578) ---
+
+struct Multipart {
+    buf: u8[>..]&,
+    start: i64,
+    boundary: u8[48],
+    boundary_len: i64,
+    finished: bool,
+    body_len: i64,
+}
+
+fn mp_append_sanitized(out: u8[>..]&, s: const u8[:]) {
+    for ch in s {
+        if ch == '"' || ch == '\r' || ch == '\n' || ch == 0 {
+            out.push('_');
+        } else {
+            out.push(ch);
+        }
+    }
+}
+
+fn mp_append_clean_ctype(out: u8[>..]&, ctype: const u8[:]) {
+    if ctype.len == 0 {
+        out.append("application/octet-stream");
+        return;
+    }
+    for ch in ctype {
+        if ch == '\r' || ch == '\n' || ch == 0 {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+}
+
+fn multipart_new(buf: u8[>..]&) -> Multipart {
+    var raw: u8[16] = [0; 16];
+    if !random_bytes(raw[..]) {
+        var v: u64 = (hsock_now_ms() as! u64) ^ 0x9e3779b97f4a7c15;
+        for i in 16 {
+            v = v * 6364136223846793005 + 1442695040888963407;
+            raw[i] = ((v >> 56) & 0xff) as! u8;
+        }
+    }
+    var b: u8[48] = [0; 48];
+    let pfx = "----HonkBoundary";
+    for i in pfx.len { b[i] = pfx[i]; }
+    let hx = "0123456789abcdef";
+    var pos = pfx.len;
+    for i in 16 {
+        let byte = raw[i];
+        b[pos] = hx[((byte >> 4) & 15) as! i64];
+        b[pos + 1] = hx[(byte & 15) as! i64];
+        pos += 2;
+    }
+    return Multipart {
+        buf: buf,
+        start: buf.len,
+        boundary: b,
+        boundary_len: pos,
+        finished: false,
+        body_len: 0,
+    };
+}
+
+fn mp_field(mp: Multipart&, name: const u8[:], val: const u8[:]) {
+    if mp.finished { return; }
+    mp.buf.append("--");
+    mp.buf.append(mp.boundary[..mp.boundary_len]);
+    mp.buf.append("\r\nContent-Disposition: form-data; name=\"");
+    mp_append_sanitized(mp.buf, name);
+    mp.buf.append("\"\r\n\r\n");
+    mp.buf.append(val);
+    mp.buf.append("\r\n");
+}
+
+fn mp_file(mp: Multipart&, name: const u8[:], filename: const u8[:], ctype: const u8[:], data: const u8[:]) {
+    if mp.finished { return; }
+    mp.buf.append("--");
+    mp.buf.append(mp.boundary[..mp.boundary_len]);
+    mp.buf.append("\r\nContent-Disposition: form-data; name=\"");
+    mp_append_sanitized(mp.buf, name);
+    mp.buf.append("\"; filename=\"");
+    mp_append_sanitized(mp.buf, filename);
+    mp.buf.append("\"\r\nContent-Type: ");
+    mp_append_clean_ctype(mp.buf, ctype);
+    mp.buf.append("\r\n\r\n");
+    mp.buf.append(data);
+    mp.buf.append("\r\n");
+}
+
+fn mp_finish(mp: Multipart&, ctype_out: u8[>..]&) -> const u8[:], const u8[:] {
+    if !mp.finished {
+        mp.buf.append("--");
+        mp.buf.append(mp.boundary[..mp.boundary_len]);
+        mp.buf.append("--\r\n");
+        mp.finished = true;
+        mp.body_len = mp.buf.len - mp.start;
+    }
+    let cstart = ctype_out.len;
+    ctype_out.append("multipart/form-data; boundary=");
+    ctype_out.append(mp.boundary[..mp.boundary_len]);
+    return mp.buf[mp.start .. mp.start + mp.body_len], ctype_out[cstart..];
+}
+
+fn http_post_multipart(url: const u8[:], mp: Multipart&, out: u8[>..]&,
+                       extra_hdrs: const u8[:] = "", timeout_ms: i32 = 10000,
+                       ca_file: const u8[:] = "") -> HttpResp, bool {
+    var ctype_buf: u8[>..] = [];
+    let body_slice, ctype_slice = mp_finish(mp, ctype_buf);
+    return http_request("POST", url, body_slice, ctype_slice, out, extra_hdrs, timeout_ms, 5, ca_file);
+}
+
+fn pool_post_multipart(p: HttpPool&, url: const u8[:], mp: Multipart&, out: u8[>..]&,
+                       extra_hdrs: const u8[:] = "", timeout_ms: i32 = 10000,
+                       ca_file: const u8[:] = "", client_cert: const u8[:] = "",
+                       client_key: const u8[:] = "") -> HttpResp, bool {
+    var ctype_buf: u8[>..] = [];
+    let body_slice, ctype_slice = mp_finish(mp, ctype_buf);
+    return pool_req(p, "POST", url, body_slice, ctype_slice, out, extra_hdrs, timeout_ms, 5, ca_file, client_cert, client_key);
 }
