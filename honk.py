@@ -473,6 +473,14 @@ def uses_crypto(goose_file):
         return False
 
 
+def uses_proc(goose_file):
+    try:
+        with open(goose_file) as f:
+            return "honk_proc" in f.read()
+    except OSError:
+        return False
+
+
 def cc_env():
     """Compiler env: route C compiles through ccache when installed (same
     compiler/flags, just cached — zero effect on output binaries)."""
@@ -518,6 +526,8 @@ def build_app(goose_file, out_bin, asan=False):
         srcs.append(f"{shim}/honk_h2.c")
     if uses_crypto(goose_file):
         srcs.append(f"{shim}/honk_crypto_shim.c")
+    if uses_proc(goose_file):
+        srcs.append(f"{shim}/honk_proc_shim.c")
     # One TU per cc call: ccache cannot cache multi-file compiles, and the
     # shim objects are identical across every ASan target (cache hits).
     objdir = stem + ".asan.d"

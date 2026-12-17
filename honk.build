@@ -1,3 +1,3 @@
 c_sources = ["src/shim/honk_shim.c", "src/shim/honk_supervisor.c", "src/shim/picohttpparser.c"];
 c_include = ["src/shim"];
-exclude = ["goose_repo", "test", "examples", "docs", "sqlite", "gzip", "redis", "postgres", "http", "tls", "jwks", "grpc", "nats", "otlp", "s3"];
+exclude = ["goose_repo", "test", "examples", "docs", "sqlite", "gzip", "redis", "postgres", "http", "tls", "jwks", "grpc", "nats", "otlp", "s3", "proc"];
