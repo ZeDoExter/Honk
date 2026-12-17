@@ -1,7 +1,7 @@
 // honk.goose -- Honk package entry at repository root.
 //
 // Apps import Honk with a single line (no main.build sidecar needed):
-//   import honk from "ZeDoExter/Honk@v1.3.1";   // pinned from GitHub
+//   import honk from "ZeDoExter/Honk@v1.4.0";   // pinned from GitHub
 //   import honk from "../Honk";                 // relative local checkout
 //
 // Opt-in sibling packages live in their own dirs so minimal binaries never

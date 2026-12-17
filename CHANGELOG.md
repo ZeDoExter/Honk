@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.4.0 — Enterprise Microservice Runtime, Supervision, JWKS, gRPC & Messaging
+
+- **Resilient outbound HTTP (`http/`)**: added fixed-slot keep-alive `HttpPool` (auto-redial on stale sockets), `poll()`-multiplexed concurrent `HttpBatch` fan-out (up to 16 parallel requests), `RetryCfg` (`Retry-After` + backoff), `CircuitBreaker`, forward proxy (`http_proxy` + HTTPS `CONNECT`), per-thread DNS cache (`HSOCK_DNS_ENTRIES`), and outbound client mTLS (`hsock_tls_upgrade_mtls`).
+- **Kernel-interruptible deadlines & client-disconnect cancellation**: added `$HONK_REQUEST_TIMEOUT_MS`, `app.deadline(ms)`, `app.cancelled()`, 2-fd `poll()` watching `active_client_fd` (`POLLRDHUP|POLLHUP|POLLERR`) across weak-linked `honk_sock_shim.c` (`http/`, `HttpBatch`, `RetryCfg`, `postgres/`, `redis/`, `nats/`), and automatic `504 Gateway Timeout` on overrun.
+- **Dedicated worker supervisor & zero-downtime upgrades (`src/shim/honk_supervisor.c`)**: added `$HONK_SUPERVISE=1` / `honk::supervise` / `honk::listen_supervised` (`signalfd` + `poll`), crash respawn with exponential backoff (`honk_worker_restarts_total`), `SIGHUP` rolling reload, `SIGUSR2` zero-downtime binary re-exec via `SCM_RIGHTS` / `HONK_INHERIT_LISTEN_FDS` `SO_REUSEPORT` fd preservation + Unix socket inheritance, and zero-dependency systemd `sd_notify` (`READY`/`WATCHDOG`/`STOPPING`).
+- **Non-blocking event-driven SSE & chunked streaming**: added per-connection `epoll` stream state machine, `EPOLLOUT` queue + `$HONK_MAX_PENDING_TX` backpressure, automatic SSE keepalive heartbeats, instant disconnect cleanup, `0\r\n\r\n` shutdown drain, and cross-worker `AF_UNIX` bus pub/sub (`app.sse_subscribe`, `app.stream_open`, `sse_publish`, `stream_publish`).
+- **Cluster observability & OTLP (`honk_metrics`, `otlp/`)**: pre-fork `mmap(MAP_SHARED)` atomic cross-worker `/metrics` (`honk_workers`, aggregated requests/latency/active conns/restarts), `/healthz`, drain-aware `/readyz` (`$HONK_DRAIN_MS`), `app.span_log`, and zero-alloc batched + sampled `otlp/` (`/v1/traces`) exporter.
+- **Asymmetric JWT/JWKS (`jwks/`), server mTLS, `h2c` & Unary gRPC (`tls/`, `grpc/`)**: runtime `dlopen(libcrypto)` `RS256`/`ES256`/`EdDSA` PEM & `JwksStore` verification (`app.jwt_jwks`, `app.jwt_pem`); server mTLS (`listen_mtls*`, `peer_cn`/`peer_subject`); RFC 9113 HTTP/2 trailers + `h2c` prior-knowledge (`listen_h2c*`); unary `grpc/` package + zero-alloc Protobuf varint/bytes helpers.
+- **Connection pools, Redis Streams/locks/sessions & NATS (`postgres/`, `redis/`, `nats/`)**: 4-slot per-worker `PgPool` and `RedisPool` (lazy dial + auto-reconnect), Redis distributed rate limiter, shared sessions & JWT revocation, Redis Streams (`xadd`/`xgroup_create`/`xreadgroup`/`xack`) + atomic Lua distributed locks, and zero-dep `nats/` client (`PUB`/`HPUB` headers, queue groups, request-reply, JetStream `nats_js_pub`).
+- **Reference stack & toolchain**: added `examples/microservices/` (`gateway` + `users_svc`, non-root Alpine `Dockerfile`, K8s manifests), runtime-configurable `$HONK_MAX_BODY_SIZE` / `$HONK_MAX_PENDING_TX`, and re-pinned Goose toolchain to `v2026.6`.
+
 ## v1.3.1 — HTTP/2 Pre-`END_STREAM` Flow-Control Fix
 
 - **HTTP/2 stream `WINDOW_UPDATE` fix (`src/shim/honk_h2.c`)**: preserve
