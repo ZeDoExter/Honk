@@ -786,7 +786,7 @@ import honk_s3 from "../Honk/s3";
 
 fn main() {
     let s3, s3_ok = honk_s3::s3_cfg_env();
-    if !s3_ok { panic("missing S3_* env vars"); }
+    if !s3_ok { abort("missing S3_* env vars"); }
 
     honk::listen(18080) { app =>
         app.post("/upload") {

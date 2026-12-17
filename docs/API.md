@@ -304,7 +304,7 @@ helpers compile away completely so minimal binaries stay `~150 KiB`.
 | `honk::format_rfc3339(unix_sec, out)` / `format_rfc3339_ms(unix_ms, out)` / `parse_rfc3339(s)` | Leap-year & Howard Hinnant civil-date UTC timestamps (`Z` and `±HH:MM` offsets) |
 | `honk::verify_webhook_sha256(secret, payload, sig_hdr)` | Constant-time (`ct_eq`) HMAC-SHA256 verification for `<64hex>` or `sha256=<64hex>` |
 | `honk::verify_stripe_sig(secret, payload, sig_hdr, tolerance_sec = 300, now_sec = 0)` | Stripe `t=<ts>,v1=<hex>` signature + replay-window check (`ct_eq`, supports multiple `v1=` keys) |
-| `honk::detect_mime(data) -> const u8[:]` | Magic-byte MIME sniffer (`image/png`, `image/jpeg`, `image/webp`, `image/avif`, `image/gif`, `application/pdf`, `video/mp4`, `image/svg+xml`, `text/plain; charset=utf-8`, `application/octet-stream`) |
+| `honk::detect_mime(data) -> const u8[:]` | Magic-byte MIME sniffer (`image/webp`, `image/png`, `image/jpeg`, `image/gif`, `image/avif`, `application/pdf`, `application/zip`, `application/gzip`, `video/mp4`, `audio/mpeg`, `audio/wav`, `audio/ogg`, `application/wasm`, `text/plain; charset=utf-8`, `application/octet-stream`) |
 | `honk::url_encode(s, out)` / `url_decode_pct(s, out)` | RFC 3986 percent-encoding (`[A-Za-z0-9-_.~]`) & strict `%XX` decode (`+` stays literal) |
 | `honk::query_begin(out, base = "")` / `qb.add(k, v)` / `qb.add_int(k, n)` / `qb.finish()` | Zero-copy query string builder into caller `u8[>..]&` |
 
@@ -336,7 +336,7 @@ helpers compile away completely so minimal binaries stay `~150 KiB`.
 |---|---|
 | `honk_proc::args_new()` / `a.add(arg) -> bool` | Zero-shell `argv` builder (max 64 args, 32 KiB, rejects embedded NUL) |
 | `honk_proc::proc_cmd2` / `proc_cmd3` / `proc_cmd4` | Shorthand `ProcArgs` builders (and 1-call `proc_run` overloads writing `stdout_out`) |
-| `honk_proc::proc_pipe(args, stdin_data, stdout_out, stderr_out, timeout_ms = 30000, max_out = 16777216, cwd = "") -> ProcResult` | `fork` + `execvp` (no `/bin/sh`, `PR_SET_PDEATHSIG(SIGKILL)`, `setpgid`, close-on-exec pipe FDs); streams `stdin`, captures capped `stdout`/`stderr`, `SIGKILL`s process group on timeout, `app.cancelled()`, or `SIGTERM` (`ProcResult { exit_code, term_sig, timed_out, cancelled, overflow, ok }`) |
+| `honk_proc::proc_pipe(args, stdin_data, stdout_out, stderr_out, timeout_ms = 30000, max_out = 16777216, cwd = "") -> ProcResult` | `fork` + `execvp` (no `/bin/sh`, `pipe2(..., O_NONBLOCK \| O_CLOEXEC)`, `SYS_close_range` with `/proc/self/fd` fallback); streams `stdin`, captures capped `stdout`/`stderr`, `kill(pid, SIGKILL)` + `waitpid` reap on timeout, `app.cancelled()`, or `SIGTERM` (`ProcResult { exit_code, term_sig, timed_out, cancelled, overflow, ok }`) |
 | `honk_proc::proc_run(args, stdout_out, timeout_ms = 30000) -> exit_code, bool` | Convenience wrapper over `proc_pipe` with empty `stdin` |
 | `honk_proc::proc_spawn(args, cwd = "") -> pid` / `proc_poll(pid)` / `proc_kill(pid, sig = 15)` / `proc_wait(pid, timeout_ms = 5000)` | Non-blocking background child spawn, `WNOHANG` poll, signal, and timed wait/reap |
 | `honk_proc::temp_file(dir, prefix, suffix, path_out)` / `temp_dir(dir, prefix, path_out)` | `mkstemps`/`mkdtemp` (`0600`/`0700`); appends created path into `path_out` |
