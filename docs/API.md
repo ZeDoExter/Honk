@@ -5,18 +5,22 @@ All application-facing modules and functions. Honk ships `honk.goose` +
 and `gzip/`, and opt-in pure-Goose submodules under `src/honk_*/`):
 
 ```goose
-import honk from "ZeDoExter/Honk@v1.4.0";   // or relative "../Honk"
+import honk from "ZeDoExter/Honk@v1.5.0";   // or relative "../Honk"
 import honk.src.honk_auth.honk_auth;        // opt-in: JWT (HS256) + signed cookies
 import honk.src.honk_pw.honk_pw;            // opt-in: Argon2id / scrypt / PBKDF2 password hashing
 import honk.src.honk_ws.honk_ws;            // opt-in: RFC 6455 WebSockets
 import honk.src.honk_openapi.honk_openapi;  // opt-in: OpenAPI 3.1.0 + Docs UI
 import honk.src.honk_html.honk_html;        // opt-in: XSS-safe streaming HTML builder
 import honk.src.honk_metrics.honk_metrics;  // opt-in: Prometheus /metrics + W3C traceparent
+import honk.src.honk_util.honk_util;        // opt-in: UUID v4/v7, RFC3339, webhook HMAC, MIME, QueryBuilder
 import honk_sqlite from "../Honk/sqlite";   // opt-in: SQLite (-lsqlite3)
 import honk_gzip from "../Honk/gzip";       // opt-in: dynamic gzip (-lz)
 import honk_redis from "../Honk/redis";     // opt-in: Redis RESP2 (TCP/TLS/Unix, 0 ext libs)
 import honk_pg from "../Honk/postgres";     // opt-in: PostgreSQL Wire v3 + SCRAM + TLS (0 ext libs)
-import honk_http from "../Honk/http";       // opt-in: outbound HTTP/1.1 + HTTPS (0 ext libs)
+import honk_http from "../Honk/http";       // opt-in: outbound HTTP/1.1 + HTTPS + Multipart (0 ext libs)
+import honk_s3 from "../Honk/s3";           // opt-in: S3 / R2 / MinIO SigV4 client (0 ext libs)
+import honk_proc from "../Honk/proc";       // opt-in: zero-shell subprocess runner + OS fs (0 ext libs)
+import honk_crypto from "../Honk/crypto";   // opt-in: AES-256-GCM AEAD + HKDF-SHA256 (runtime libcrypto)
 import honk_tls from "../Honk/tls";         // opt-in: Native TLS 1.2/1.3 HTTPS & WSS (runtime libssl)
 import honk.src.honk_test.honk_test;        // opt-in: in-memory unit tester
 ```
@@ -288,3 +292,62 @@ helpers compile away completely so minimal binaries stay `~150 KiB`.
 | `$HONK_SUPERVISE` / `$HONK_EXEC_BIN` / `$HONK_REQUEST_TIMEOUT_MS` | `1` enables dedicated supervisor on `listen()`/`workers_env()`; binary path for `SIGUSR2` upgrade; default request timeout in ms |
 | `honk::otel_otlp_span_json(out, service, name, trace_id, span_id[, parent], status, start_ns, end_ns)` | OTLP/HTTP `resourceSpans` JSON |
 | `app.span_log(service, route)` | One-line NDJSON span via `honk_log_line` |
+
+## Utilities & Periodic Event-Loop Tick (`import honk.src.honk_util.honk_util;`, `honk_app`)
+
+| Signature | Notes |
+|---|---|
+| `honk::set_tick_ms(ms)` / `$HONK_TICK_MS` | Configure periodic `on_tick` interval in ms (`0` disables); call before `listen()` |
+| `app.on_tick() { … };` | Synthetic `TICK` turn (`fd == -2`); runs inside worker `epoll` loop without socket I/O or `/metrics` pollution |
+| `honk::uuid_v4(out)` / `uuid_v7(out)` / `is_uuid(s)` | CSPRNG RFC 4122 UUID v4, monotonic millisecond RFC 9562 UUID v7, lowercase/uppercase validator |
+| `honk::hex_encode(src, out)` / `hex_decode(hex_str, out)` | Lowercase hex encode & strict even-length hex decode (`-> slice, bool`) |
+| `honk::format_rfc3339(unix_sec, out)` / `format_rfc3339_ms(unix_ms, out)` / `parse_rfc3339(s)` | Leap-year & Howard Hinnant civil-date UTC timestamps (`Z` and `±HH:MM` offsets) |
+| `honk::verify_webhook_sha256(secret, payload, sig_hdr)` | Constant-time (`ct_eq`) HMAC-SHA256 verification for `<64hex>` or `sha256=<64hex>` |
+| `honk::verify_stripe_sig(secret, payload, sig_hdr, tolerance_sec = 300, now_sec = 0)` | Stripe `t=<ts>,v1=<hex>` signature + replay-window check (`ct_eq`, supports multiple `v1=` keys) |
+| `honk::detect_mime(data) -> const u8[:]` | Magic-byte MIME sniffer (`image/png`, `image/jpeg`, `image/webp`, `image/avif`, `image/gif`, `application/pdf`, `video/mp4`, `image/svg+xml`, `text/plain; charset=utf-8`, `application/octet-stream`) |
+| `honk::url_encode(s, out)` / `url_decode_pct(s, out)` | RFC 3986 percent-encoding (`[A-Za-z0-9-_.~]`) & strict `%XX` decode (`+` stays literal) |
+| `honk::query_begin(out, base = "")` / `qb.add(k, v)` / `qb.add_int(k, n)` / `qb.finish()` | Zero-copy query string builder into caller `u8[>..]&` |
+
+## Outbound Multipart Form-Data (`http/honk_http`)
+
+| Signature | Notes |
+|---|---|
+| `honk_http::multipart_new(buf) -> Multipart` | Start RFC 7578 `multipart/form-data` body with OS CSPRNG boundary |
+| `mp.mp_field(name, val)` / `mp.mp_file(name, filename, ctype, data)` | Append form field or file part (`"` / CR / LF / NUL sanitized in header params) |
+| `mp.mp_finish(ctype_out) -> body, ctype` | Finalize `--<boundary>--` and return `(body_slice, "multipart/form-data; boundary=...")` |
+| `honk_http::http_post_multipart(url, mp, out, extra_hdrs = "", timeout_ms = 10000, ca_file = "")` | Finalize and `POST` multipart form over HTTP/1.1 or HTTPS |
+| `honk_http::pool_post_multipart(pool, url, mp, out, ...)` | Pooled multipart `POST` reusing `HttpPool` (supports custom CA & client mTLS) |
+
+## S3 / R2 / MinIO Object Storage (`s3/honk_s3`, zero compile-time `-dev` libs)
+
+| Signature | Notes |
+|---|---|
+| `honk_s3::s3_cfg(endpoint, region, bucket, access_key, secret_key, path_style = false, ca_file = "")` | Construct AWS SigV4 (`AWS4-HMAC-SHA256`) client config (rejects CRLF/NUL) |
+| `honk_s3::s3_cfg_env() -> S3Config, bool` | Load from `S3_ENDPOINT`/`AWS_ENDPOINT_URL`, `S3_REGION`/`AWS_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY`/`AWS_ACCESS_KEY_ID`, `S3_SECRET_KEY`/`AWS_SECRET_ACCESS_KEY`, `S3_PATH_STYLE`, `S3_CA_FILE` |
+| `honk_s3::s3_put(cfg, key, data, ctype = "application/octet-stream", cache_ctl = "", timeout_ms = 10000) -> bool` | Header-signed `PUT` (virtual-hosted or `path_style`, UTF-8 key SigV4 URI encoding) |
+| `honk_s3::s3_put_pool(pool, cfg, key, data, ...)` / `s3_get_pool(pool, cfg, key, out, ...)` | Pooled `PUT` / `GET` reusing `honk_http::HttpPool` |
+| `honk_s3::s3_get(cfg, key, out, timeout_ms = 10000) -> slice, bool` | Header-signed `GET` appending object bytes to `out` |
+| `honk_s3::s3_head(cfg, key, timeout_ms = 5000) -> size, bool` / `s3_delete(cfg, key, timeout_ms = 5000) -> bool` | Existence/size `HEAD` and object `DELETE` |
+| `honk_s3::s3_presign_get(cfg, key, expires_sec, out, now_sec = 0)` / `s3_presign_put(...)` | Query-string SigV4 (`UNSIGNED-PAYLOAD`, clamped `1..604800` s) presigned URLs |
+
+## Subprocess Runner & OS Filesystem (`proc/honk_proc`, zero external libs)
+
+| Signature | Notes |
+|---|---|
+| `honk_proc::args_new()` / `a.add(arg) -> bool` | Zero-shell `argv` builder (max 64 args, 32 KiB, rejects embedded NUL) |
+| `honk_proc::proc_cmd2` / `proc_cmd3` / `proc_cmd4` | Shorthand `ProcArgs` builders (and 1-call `proc_run` overloads writing `stdout_out`) |
+| `honk_proc::proc_pipe(args, stdin_data, stdout_out, stderr_out, timeout_ms = 30000, max_out = 16777216, cwd = "") -> ProcResult` | `fork` + `execvp` (no `/bin/sh`, `PR_SET_PDEATHSIG(SIGKILL)`, `setpgid`, close-on-exec pipe FDs); streams `stdin`, captures capped `stdout`/`stderr`, `SIGKILL`s process group on timeout, `app.cancelled()`, or `SIGTERM` (`ProcResult { exit_code, term_sig, timed_out, cancelled, overflow, ok }`) |
+| `honk_proc::proc_run(args, stdout_out, timeout_ms = 30000) -> exit_code, bool` | Convenience wrapper over `proc_pipe` with empty `stdin` |
+| `honk_proc::proc_spawn(args, cwd = "") -> pid` / `proc_poll(pid)` / `proc_kill(pid, sig = 15)` / `proc_wait(pid, timeout_ms = 5000)` | Non-blocking background child spawn, `WNOHANG` poll, signal, and timed wait/reap |
+| `honk_proc::temp_file(dir, prefix, suffix, path_out)` / `temp_dir(dir, prefix, path_out)` | `mkstemps`/`mkdtemp` (`0600`/`0700`); appends created path into `path_out` |
+| `honk_proc::mkdir_all(path, mode = 493)` / `remove_all(path)` / `file_stat(path)` / `chmod_file(path, mode)` | Recursive `mkdir -p`, `nftw`-free `rm -rf` (does not follow symlinks), `lstat` -> `FileStat`, `chmod` |
+
+## AEAD Encryption & Key Derivation (`crypto/honk_crypto`, runtime `libcrypto.so.3`)
+
+| Signature | Notes |
+|---|---|
+| `honk_crypto::aes256_gcm_seal(key32, plaintext, aad, out) -> slice, bool` | AES-256-GCM with fresh 12-byte CSPRNG nonce (`[nonce12][ciphertext][tag16]`) |
+| `honk_crypto::aes256_gcm_seal_nonce(key32, nonce12, plaintext, aad, out) -> slice, bool` | Deterministic 12-byte-nonce AES-256-GCM (for RFC / KAT vectors) |
+| `honk_crypto::aes256_gcm_open(key32, sealed, aad, out) -> slice, bool` | Tag-before-output authenticated decryption; wipes temp buffer and preserves `out` on failure |
+| `honk_crypto::aes256_gcm_seal_b64url` / `aes256_gcm_open_b64url` | Unpadded Base64URL-wrapped AES-256-GCM tokens |
+| `honk_crypto::hkdf_sha256(ikm, salt, info, out_len, out) -> slice, bool` | Pure-Goose RFC 5869 HKDF-SHA256 Extract + Expand (`0..8160` bytes) |

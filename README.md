@@ -15,7 +15,7 @@ curl http://127.0.0.1:18080/               # Hello from my-api!
 A complete Hello World is **4 lines of Goose** (no `.build` file needed):
 
 ```goose
-import honk from "ZeDoExter/Honk@v1.4.0";
+import honk from "ZeDoExter/Honk@v1.5.0";
 fn main() {
     honk::listen(18080) { app => app.get("/", "Hello, World!"); };
 }
@@ -25,7 +25,7 @@ Static routes, `:params`, `*` wildcards, and streaming JSON in **9 lines** —
 with automatic `404` / `405` handling and zero closure allocations:
 
 ```goose
-import honk from "ZeDoExter/Honk@v1.4.0";
+import honk from "ZeDoExter/Honk@v1.5.0";
 fn main() {
     honk::listen(18080) { app =>
         app.get("/health", "ok");
@@ -66,13 +66,13 @@ How it gets there:
 | [`examples/auth_ssr/`](examples/auth_ssr/) | Production SSR + Auth starter (`honk_html` + Argon2id + signed cookies + CSRF + SQLite + `/metrics` + `Dockerfile`) |
 | [`examples/microservices/`](examples/microservices/) | Gateway + users service reference stack (JWKS, pool, fan-out, circuit breaker, mTLS/h2c/gRPC, probes, metrics, Dockerfile, K8s manifest) |
 | [`examples/chat/`](examples/chat/) | Multi-room WebSocket chat dogfood app (rooms + JWT + SQLite + rate limits) |
-| [`docs/DECISIONS.md`](docs/DECISIONS.md) | Architecture decision record (D-001–D-038) |
+| [`docs/DECISIONS.md`](docs/DECISIONS.md) | Architecture decision record (D-001–D-042) |
 
 ## Build, test, deploy
 
 ```sh
 ./honk test                                # everything: 900k turns + suites + ASan
-./honk new my-api --git                    # standalone repo pinned to ZeDoExter/Honk@v1.4.0
+./honk new my-api --git                    # standalone repo pinned to ZeDoExter/Honk@v1.5.0
 ./honk build my-api --release              # -> my-api/dist/main, zero dependencies
 ./my-api/dist/main 8080                    # single worker (SIGINT/SIGTERM drains cleanly)
 HONK_WORKERS=auto ./my-api/dist/main 8080  # scale across all available CPU cores
@@ -153,8 +153,8 @@ no pre-serialized literals, no strawman configs.
 
 **Today**:
 
-- **CLI & packaging**: `./honk` CLI (`setup` (prebuilt Goose + SHA-256 verify when published, else source build) / `doctor` / `new [--git]` / `dev` / `build` / `test`, `ccache`-accelerated C compiles), zero-sidecar root package (`import honk from "ZeDoExter/Honk@v1.4.0";`), static musl `FROM scratch` Dockerfiles (`167 KB` quickstart, `1.82 MB` auth_ssr), GitHub Actions CI.
-- **Routing, config, & lifecycle**: `honk::listen`, unified zero-copy pattern routing (`get`/`post`/`put`/`patch`/`delete`/`options`/`all`, nestable `app.group("/api")`, up to 8 named `:params` + `param_dec` + suffixes like `/todos/:id/toggle`, `/*` `app.tail`, typed `*_int` routes, automatic `404`/`405`), `honk::env` / `env_or` / `env_int_or` / `load_dotenv`, `app.cors()` / `app.cors_cfg()` (origin allowlist + `Vary: Origin`), `app.bearer()`, `app.rate_limit()` / `rate_limit_key()`, `app.json_errors()`, `app.server_timing()`, `app.request_id()`, single-write NDJSON `app.access_log()`, `app.after()`, **kernel-interruptible per-request deadlines & client-disconnect cancellation** (`$HONK_REQUEST_TIMEOUT_MS`, `app.deadline(ms)`, `app.cancelled()`, automatic `504`).
+- **CLI & packaging**: `./honk` CLI (`setup` (prebuilt Goose + SHA-256 verify when published, else source build) / `doctor` / `new [--git]` / `dev` / `build` / `test`, `ccache`-accelerated C compiles), zero-sidecar root package (`import honk from "ZeDoExter/Honk@v1.5.0";`), static musl `FROM scratch` Dockerfiles (`167 KB` quickstart, `1.82 MB` auth_ssr), GitHub Actions CI.
+- **Routing, config, & lifecycle**: `honk::listen`, unified zero-copy pattern routing (`get`/`post`/`put`/`patch`/`delete`/`options`/`all`, nestable `app.group("/api")`, up to 8 named `:params` + `param_dec` + suffixes like `/todos/:id/toggle`, `/*` `app.tail`, typed `*_int` routes, automatic `404`/`405`), `honk::env` / `env_or` / `env_int_or` / `load_dotenv`, `app.cors()` / `app.cors_cfg()` (origin allowlist + `Vary: Origin`), `app.bearer()`, `app.rate_limit()` / `rate_limit_key()`, `app.json_errors()`, `app.server_timing()`, `app.request_id()`, single-write NDJSON `app.access_log()`, `app.after()`, **periodic event-loop ticker** (`$HONK_TICK_MS`, `honk::set_tick_ms`, `app.on_tick { ... }` without socket/metrics overhead), **kernel-interruptible per-request deadlines & client-disconnect cancellation** (`$HONK_REQUEST_TIMEOUT_MS`, `app.deadline(ms)`, `app.cancelled()`, automatic `504`).
 - **JSON, forms, & streaming**: nested `app.json` / `app.json_list` streaming (`j.set`, `j.obj`, `j.arr`) + field-named `require_*` validators (string, int, float, bool), URL-encoded forms (`app.form`, `require_form`) + zero-copy RFC 7578 `multipart/form-data` uploads (`app.multipart_file`, `each_part`), inbound `Transfer-Encoding: chunked` decoding (`CL+TE` smuggling defense), outbound chunked streaming (`app.stream`) + Server-Sent Events (`app.sse`), plus **non-blocking event-driven SSE & chunked streaming with cross-worker pub/sub** (`app.sse_subscribe`, `app.stream_open`, `sse_publish`, `stream_publish`, auto-keepalive, backpressure drop).
 - **Static & media delivery**: kernel-`sendfile` `static_dir` / `static_dir_cached` / `static_file` + single-binary compile-time `app.embed` (`embed_file`), `ETag`/`304`, `Last-Modified`/`If-Modified-Since`, single-range `Range` (`206`/`416`) + `If-Range`, and zero-CPU precompressed `.br`/`.gz` sidecars.
 - **Opt-in pure-Goose modules (0 bytes unless imported)**:
@@ -164,13 +164,17 @@ no pre-serialized literals, no strawman configs.
   - `honk_openapi`: OpenAPI `3.1.0` generator + self-hostable Scalar Docs UI (`app.openapi`, `app.docs`)
   - `honk_html`: XSS-safe streaming HTML builder (`app.html() { h => … }`, `h.tag`/`void`/`attr_url`/`flag`/`text`/`comment`, `honk::render_html`)
   - `honk_metrics`: Prometheus text `0.0.4` (`/metrics` status counters + 13-bucket latency histogram + active connections, **aggregated across workers via shared memory** with a `honk_workers` gauge), `app.healthz()` / `app.readyz()` K8s probes (503 while draining or on a failed dependency), OTLP span JSON (`otel_otlp_span_json`, `app.span_log`), and strict W3C `traceparent` propagation (`app.trace_id`, `app.propagate_trace`)
+  - `honk_util`: `uuid_v4`, monotonic `uuid_v7`, `is_uuid`, `hex_encode` / `hex_decode`, leap-year-correct `format_rfc3339` / `format_rfc3339_ms` / `parse_rfc3339`, constant-time `verify_webhook_sha256` & `verify_stripe_sig`, magic-byte `detect_mime` (PNG/JPEG/WebP/AVIF/GIF/PDF/MP4/SVG/text), `url_encode` / `url_decode_pct`, and `QueryBuilder` (`query_begin` / `add` / `add_int` / `finish`)
   - `honk_test`: zero-socket in-memory unit test harness (`honk::tester()`)
 - **Opt-in sibling packages (0 bytes / 0 extra links unless imported)**:
   - `sqlite/` (`-lsqlite3`): per-worker WAL `db_connect`, `BOOLEAN`-aware `sql_json` / `sql_json_one` / `sql_json_text`, `order_dir`, `like_escape`, `insert_text`/`run_int` + low-level `Stmt`
   - `gzip/` (`-lz`): explicit per-route dynamic gzip (`app.json_gz`, `text_gz`, `html_gz`, `Accept-Encoding` + `q=0` + `Vary`)
   - `redis/` (0 compile-time libs): RESP2 client over TCP, `rediss://` TLS 1.2/1.3, or Unix (`redis_connect_url`, `redis_ensure_connected`, `GET`/`SET`/`EX`/`NX`, `INCR`, hashes, lists, `PUBLISH`/`SUBSCRIBE`/`next_message`, `raw_cmd`)
   - `postgres/` (0 compile-time libs): PostgreSQL Wire v3.0 over TCP, `SSLRequest` TLS 1.2/1.3 (Neon / Supabase / RDS), or Unix with `SCRAM-SHA-256` auth, `pg_connect_url`, scoped `pg_tx`, `pg_ping` / `pg_ensure_connected`, parameterized `$1..$32` queries, and OID-aware `app.pg_json` streaming
-  - `http/` (0 compile-time libs): outbound HTTP/1.1 & HTTPS (TLS 1.2/1.3 via runtime `libssl.so.3`, strict CA + hostname/IP SAN) client over TCP & Unix sockets (`http_get`/`post_json`/`put`/`patch`/`delete`/`head`/`http_unix`, chunked decoding, cross-origin auth-stripping redirects) + **keep-alive `HttpPool` (32 slots/worker), `poll()`-multiplexed `HttpBatch` fan-out (16), `RetryCfg` retries with `Retry-After`, `CircuitBreaker`, outbound mTLS (`http_mtls_req`) and `http_trace_hdr`**
+  - `http/` (0 compile-time libs): outbound HTTP/1.1 & HTTPS (TLS 1.2/1.3 via runtime `libssl.so.3`, strict CA + hostname/IP SAN) client over TCP & Unix sockets (`http_get`/`post_json`/`put`/`patch`/`delete`/`head`/`http_unix`, chunked decoding, cross-origin auth-stripping redirects) + **outbound RFC 7578 `Multipart` builder** (`multipart_new`, `mp_field`, `mp_file`, `mp_finish`, `http_post_multipart`, `pool_post_multipart`) + **keep-alive `HttpPool` (32 slots/worker), `poll()`-multiplexed `HttpBatch` fan-out (16), `RetryCfg` retries with `Retry-After`, `CircuitBreaker`, outbound mTLS (`http_mtls_req`) and `http_trace_hdr`**
+  - `s3/` (0 compile-time libs): zero-dep AWS SigV4 (`AWS4-HMAC-SHA256`) object storage client for S3, Cloudflare R2, and MinIO (`s3_cfg`, `s3_cfg_env`, `s3_put`/`s3_put_pool`, `s3_get`/`s3_get_pool`, `s3_head`, `s3_delete`, `s3_presign_get`, `s3_presign_put`)
+  - `proc/` (0 external libs): zero-shell `fork`/`execvp` subprocess runner (`proc_pipe` with `stdin`/`stdout`/`stderr`, timeout, `max_out` cap, and instant `SIGKILL` on `app.cancelled()` / HTTP disconnect; `proc_spawn`/`proc_poll`/`proc_kill`/`proc_wait`) + OS filesystem helpers (`temp_file`, `temp_dir`, `mkdir_all`, `remove_all`, `file_stat`, `chmod_file`)
+  - `crypto/` (runtime `libcrypto.so.3`, 0 compile-time libs): authenticated **AES-256-GCM** AEAD (`aes256_gcm_seal`, `aes256_gcm_seal_nonce`, `aes256_gcm_open`, `*_b64url` with tag-before-output decryption and memory wiping) + **RFC 5869 `hkdf_sha256`**
   - `tls/` (runtime `libssl.so.3`, zero compile-time `-lssl` / `-lnghttp2`): Native TLS 1.2/1.3 with **RFC 9113 HTTP/2 (`h2` ALPN + HPACK multiplexing + trailing HEADERS)**, **server mTLS (`listen_mtls*`, `peer_verified`/`peer_cn`/`peer_subject`)**, **cleartext `h2c` with HTTP/1.1 fallback (`listen_h2c*`)**, `http/1.1` + WSS fallback (`listen_tls`, `listen_tls_workers`, `listen_tls_at`, `static_dir`, multi-worker fork-safe)
   - `jwks/` (runtime `libcrypto.so.3`, 0 compile-time libs): asymmetric JWT verification (**RS256 / ES256 / EdDSA**) against a cached JWKS (`jwks_load_json`, `jwks_verify`) or a static PEM key, rejecting `alg: none` / `HS256` confusion, with `iss`/`aud`/`exp`/`nbf` checks and scoped `jwt_jwks` / `jwt_pem` guards
   - `grpc/` (0 compile-time libs): unary gRPC over h2/h2c (`grpc`, `grpc_ok`, `grpc_err`, `grpc-status`/`grpc-message` trailers) + protobuf varint/bytes helpers

@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.5.0 — Subprocess Runner, S3/R2 SigV4, Outbound Multipart, AEAD Crypto & Core Utilities
+
+- **Zero-shell subprocess runner & OS filesystem (`proc/`, `src/shim/honk_proc_shim.c`)**: opt-in `fork`/`execvp` runner (`proc_pipe`, `proc_run`, `proc_cmd2`/`3`/`4`, `proc_spawn`/`proc_poll`/`proc_kill`/`proc_wait`) with `PR_SET_PDEATHSIG(SIGKILL)`, `setpgid`, capped stdout/stderr, and instant `SIGKILL` + reap on timeout, `app.cancelled()`, HTTP client disconnect, or `SIGTERM`; plus `temp_file`, `temp_dir`, `mkdir_all`, `remove_all`, `file_stat`, and `chmod_file` (zero external libraries).
+- **S3 / R2 / MinIO SigV4 client (`s3/`) & outbound `Multipart` (`http/`)**: pure-Goose `AWS4-HMAC-SHA256` client (`s3_cfg`, `s3_cfg_env`, `s3_put`/`s3_put_pool`, `s3_get`/`s3_get_pool`, `s3_head`, `s3_delete`, `s3_presign_get`, `s3_presign_put`) supporting virtual-hosted and path-style buckets; plus RFC 7578 outbound `Multipart` builder (`multipart_new`, `mp_field`, `mp_file`, `mp_finish`, `http_post_multipart`, `pool_post_multipart`) with OS CSPRNG boundaries and header sanitization.
+- **AES-256-GCM AEAD & HKDF-SHA256 (`crypto/`, `src/shim/honk_crypto_shim.c`)**: runtime `dlopen(libcrypto)` authenticated encryption (`aes256_gcm_seal`, `aes256_gcm_seal_nonce`, `aes256_gcm_open`, `*_b64url`) verifying the GCM tag before exposing plaintext and wiping temp buffers on cleanup, plus pure-Goose RFC 5869 `hkdf_sha256` (`0..8160` bytes) with zero `-lcrypto` link bloat.
+- **Standard utilities & periodic `on_tick()` (`src/honk_util/`, `honk_app`, `honk_serve`)**: opt-in `honk_util` (`uuid_v4`, monotonic `uuid_v7`, `is_uuid`, `hex_encode`/`hex_decode`, leap-year-correct `format_rfc3339`/`format_rfc3339_ms`/`parse_rfc3339`, constant-time `verify_webhook_sha256` & `verify_stripe_sig`, magic-byte `detect_mime`, `url_encode`/`url_decode_pct`, `QueryBuilder`) and synthetic worker event-loop `app.on_tick()` (`$HONK_TICK_MS` / `honk::set_tick_ms`) with zero socket I/O or `/metrics` pollution.
+- **CLI & toolchain**: wired `test_proc`, `test_util`, `test_s3`, and `test_crypto` (Release + ASan+UBSan+LSan) into `./honk test`, updated `uses_proc`/`uses_sock` shim detection in `honk.py`, excluded `proc`/`s3`/`crypto` in root `honk.build`, and bumped `ZeDoExter/Honk@v1.5.0`.
+
 ## v1.4.0 — Enterprise Microservice Runtime, Supervision, JWKS, gRPC & Messaging
 
 - **Resilient outbound HTTP (`http/`)**: added fixed-slot keep-alive `HttpPool` (auto-redial on stale sockets), `poll()`-multiplexed concurrent `HttpBatch` fan-out (up to 16 parallel requests), `RetryCfg` (`Retry-After` + backoff), `CircuitBreaker`, forward proxy (`http_proxy` + HTTPS `CONNECT`), per-thread DNS cache (`HSOCK_DNS_ENTRIES`), and outbound client mTLS (`hsock_tls_upgrade_mtls`).

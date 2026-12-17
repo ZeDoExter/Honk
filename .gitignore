@@ -68,5 +68,13 @@ test/test_supervisor
 test/test_supervisor_asan
 test/test_async_stream
 test/test_async_stream_asan
+test/test_proc
+test/test_proc_asan
+test/test_util
+test/test_util_asan
+test/test_s3
+test/test_s3_asan
+test/test_crypto
+test/test_crypto_asan
 examples/microservices/gateway
 examples/microservices/users_svc

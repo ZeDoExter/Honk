@@ -323,7 +323,7 @@ def cmd_setup(args):
     return cmd_doctor([])
 
 
-HONK_GIT_SOURCE = "ZeDoExter/Honk@v1.4.0"
+HONK_GIT_SOURCE = "ZeDoExter/Honk@v1.5.0"
 
 SCAFFOLD_MAIN = '''// {name} -- a Honk application (no .build file needed).
 //
@@ -451,7 +451,10 @@ def uses_sock(goose_file):
     try:
         with open(goose_file) as f:
             txt = f.read()
-            return "honk_redis" in txt or "honk_pg" in txt or "honk_http" in txt or "honk_s3" in txt
+            return any(k in txt for k in (
+                "honk_redis", "honk_pg", "honk_http", "honk_s3",
+                "honk_nats", "honk_otlp",
+            ))
     except OSError:
         return False
 
@@ -794,6 +797,10 @@ def cmd_test(_args):
         build("test/test_cancel.goose", "test/test_cancel"),
         build("test/test_supervisor.goose", "test/test_supervisor"),
         build("test/test_async_stream.goose", "test/test_async_stream"),
+        build("test/test_proc.goose", "test/test_proc"),
+        build("test/test_util.goose", "test/test_util"),
+        build("test/test_s3.goose", "test/test_s3"),
+        build("test/test_crypto.goose", "test/test_crypto"),
         build("examples/quickstart/app.goose", "examples/quickstart/app"),
         build("examples/fullstack_todo/app.goose", "examples/fullstack_todo/app"),
         build("examples/auth_ssr/app.goose", "examples/auth_ssr/app"),
@@ -844,6 +851,14 @@ def cmd_test(_args):
          lambda: suite(["python3", "test/test_cancel.py", "./test/test_cancel", "Release"]))
     gate("dedicated supervisor suite (Release)",
          lambda: suite(["python3", "test/test_supervisor.py", "./test/test_supervisor", "18530", "Release"]))
+    gate("proc + fs suite (Release)",
+         lambda: suite(["python3", "test/test_proc.py", "./test/test_proc", "Release"]))
+    gate("stdlib util + on_tick suite (Release)",
+         lambda: suite(["python3", "test/test_util.py", "./test/test_util", "Release"]))
+    gate("S3 SigV4 + outbound multipart suite (Release)",
+         lambda: suite(["python3", "test/test_s3.py", "./test/test_s3", "Release"]))
+    gate("crypto AES-256-GCM + HKDF suite (Release)",
+         lambda: suite(["python3", "test/test_crypto.py", "./test/test_crypto", "Release"]))
     gate("build: ASan server + unit + helpers + dsl + net + fullstack-test + fullstack", lambda: [
         build_asan("src/server.goose", "src/server_asan"),
         build_asan("test/test_unit_app.goose", "test/test_unit_app_asan"),
@@ -867,6 +882,10 @@ def cmd_test(_args):
         build_asan("test/test_cancel.goose", "test/test_cancel_asan"),
         build_asan("test/test_supervisor.goose", "test/test_supervisor_asan"),
         build_asan("test/test_async_stream.goose", "test/test_async_stream_asan"),
+        build_asan("test/test_proc.goose", "test/test_proc_asan"),
+        build_asan("test/test_util.goose", "test/test_util_asan"),
+        build_asan("test/test_s3.goose", "test/test_s3_asan"),
+        build_asan("test/test_crypto.goose", "test/test_crypto_asan"),
         build_asan("examples/fullstack_todo/app.goose", "examples/fullstack_todo/app_asan"),
     ])
     gate("in-memory unit suite (ASan+UBSan+LSan)",
@@ -909,6 +928,14 @@ def cmd_test(_args):
          lambda: suite(["python3", "test/test_cancel.py", "./test/test_cancel_asan", "ASan"]))
     gate("dedicated supervisor suite (ASan+UBSan+LSan)",
          lambda: suite(["python3", "test/test_supervisor.py", "./test/test_supervisor_asan", "18535", "ASan"]))
+    gate("proc + fs suite (ASan+UBSan+LSan)",
+         lambda: suite(["python3", "test/test_proc.py", "./test/test_proc_asan", "ASan"]))
+    gate("stdlib util + on_tick suite (ASan+UBSan+LSan)",
+         lambda: suite(["python3", "test/test_util.py", "./test/test_util_asan", "ASan"]))
+    gate("S3 SigV4 + outbound multipart suite (ASan+UBSan+LSan)",
+         lambda: suite(["python3", "test/test_s3.py", "./test/test_s3_asan", "ASan"]))
+    gate("crypto AES-256-GCM + HKDF suite (ASan+UBSan+LSan)",
+         lambda: suite(["python3", "test/test_crypto.py", "./test/test_crypto_asan", "ASan"]))
     gate("fullstack suite (Release)",
          lambda: suite(["python3", "test/test_fullstack.py", "./test/app_fullstack", "18440", "Release"]))
     gate("fullstack suite (ASan+UBSan+LSan)",
