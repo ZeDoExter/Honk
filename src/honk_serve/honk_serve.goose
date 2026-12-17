@@ -52,20 +52,53 @@ fn listen_cfg_or_abort(cfg: Config&) {
     guard honk_worker_init(cfg.port) == 0 else { abort("honk_worker_init failed"); }
 }
 
+// Periodic event-loop tick interval in ms (-1 = read $HONK_TICK_MS once on startup, 0 = disabled).
+var g_tick_ms: i64 = -1;
+
 // Event loop: feeds every ready fd to F(fd, date) until shutdown is
 // requested (SIGINT, SIGTERM, or honk_request_stop), then drains queued
 // outbound bytes and shuts the worker down cleanly for LSan.
 inline fn serve<F>() {
+    if g_tick_ms < 0 {
+        g_tick_ms = 0;
+        var ev_buf: u8[>..] = [];
+        let en = honk_env_get("HONK_TICK_MS", ev_buf);
+        if en > 0 {
+            let v, ok = parse_int(ev_buf[..]);
+            if ok && v > 0 { g_tick_ms = v; }
+        }
+    }
+    var last_tick_ms = honk_now_ns() / 1000000;
     var ready_fds: i32[256] = [0; 256];
     var date_hdr: u8[29] = [0; 29];
     loop {
-        let nfds = honk_wait(ready_fds, date_hdr, 100);
-        if nfds > 0 {
-            assert(nfds <= 256);
-            for i in nfds {
-                let fd = ready_fds[i];
-                F(fd, date_hdr);
+        var wait_ms: i32 = 100;
+        if g_tick_ms > 0 {
+            let now0 = honk_now_ns() / 1000000;
+            let rem = g_tick_ms - (now0 - last_tick_ms);
+            if rem <= 0 {
+                wait_ms = 0;
+            } else if rem < 100 {
+                wait_ms = rem as! i32;
             }
+        }
+        let nfds = honk_wait(ready_fds, date_hdr, wait_ms);
+        let n_fds = if nfds > 0 { nfds } else { 0 };
+        var n_dispatch = n_fds;
+        var do_tick = false;
+        if g_tick_ms > 0 {
+            let now_ms = honk_now_ns() / 1000000;
+            if now_ms - last_tick_ms >= g_tick_ms {
+                last_tick_ms = now_ms;
+                do_tick = true;
+                n_dispatch++;
+            }
+        }
+        for i in n_dispatch {
+            let is_tick = do_tick && i == n_fds;
+            if is_tick && honk_should_stop() != 0 { break; }
+            let fd: i32 = if is_tick { -2 as! i32 } else { ready_fds[i] };
+            F(fd, date_hdr);
         }
         if honk_should_stop() != 0 {
             honk_worker_shutdown();
@@ -369,38 +402,47 @@ inline fn request_run<F>(ctx: Ctx&, tx_buf: u8[>..]&, date: const u8[:]) {
 // headers under pipelining (wrk never pipelines, so batching bought nothing
 // measurable; correctness first).
 inline fn request<F>(fd: i32, date: const u8[:]) {
-    let wsi = honk_conn_ws_slot(fd);
-    if wsi >= 0 {
-        ws_turn(fd, wsi, date) { c => F(c); };
-        return;
-    }
-    if honk_conn_stream_mode(fd) != 0 {
-        return;
+    let is_tick = fd == -2;
+    if !is_tick {
+        let wsi = honk_conn_ws_slot(fd);
+        if wsi >= 0 {
+            ws_turn(fd, wsi, date) { c => F(c); };
+            return;
+        }
+        if honk_conn_stream_mode(fd) != 0 {
+            return;
+        }
     }
     var rx_buf: u8[>..] = [];
-    let base_top = honk_debug_stack_base(rx_buf);
-    let total = honk_conn_read(fd, rx_buf);
-    if total <= 0 {
-        assert(honk_debug_stack_top(rx_buf) == base_top);
-        return;
+    var base_top: i64 = 0;
+    if !is_tick {
+        base_top = honk_debug_stack_base(rx_buf);
+        let total = honk_conn_read(fd, rx_buf);
+        if total <= 0 {
+            assert(honk_debug_stack_top(rx_buf) == base_top);
+            return;
+        }
     }
 
     var cursor: i32 = 0;
     var close_conn = false;
+    var tick_pending = is_tick;
 
-    while cursor < rx_buf.len {
+    while tick_pending || cursor < rx_buf.len {
         var req = RawReq { .. };
-        let rem: const u8[:] = rx_buf[cursor..];
-        let pret = honk_parse_req(rem, req);
-        if pret == -2 {
-            break;
-        }
-        if pret < 0 {
-            var txe: u8[>..] = [];
-            write_error_response(txe, pret, date);
-            honk_send(fd, txe);
-            close_conn = true;
-            break;
+        if !tick_pending {
+            let rem_chk: const u8[:] = rx_buf[cursor..];
+            let pret = honk_parse_req(rem_chk, req);
+            if pret == -2 {
+                break;
+            }
+            if pret < 0 {
+                var txe: u8[>..] = [];
+                write_error_response(txe, pret, date);
+                honk_send(fd, txe);
+                close_conn = true;
+                break;
+            }
         }
         {
             // Per-request scope: all builders reset at block exit.
@@ -409,11 +451,12 @@ inline fn request<F>(fd: i32, date: const u8[:]) {
             var dom_buf: json::Node[>..] = [];
             var dstr_buf: u8[>..] = [];
             var tx_buf: u8[>..] = [];
-            let method = rem[req.method_off .. req.method_end];
-            let full_path = rem[req.path_off .. req.path_end];
-            let body = rem[req.body_off .. req.body_end];
+            let rem: const u8[:] = if tick_pending { "" } else { rx_buf[cursor..] };
+            let method = if tick_pending { "TICK" } else { rem[req.method_off .. req.method_end] };
+            let full_path = if tick_pending { "/__tick" } else { rem[req.path_off .. req.path_end] };
+            let body = if tick_pending { "" } else { rem[req.body_off .. req.body_end] };
             // Raw header block: bytes between the request line and body_off.
-            let hb = req.body_off as! i64;
+            let hb = if tick_pending { 0 } else { req.body_off as! i64 };
             var line_end = -1;
             var k: i64 = 0;
             while k + 1 < hb {
@@ -424,10 +467,19 @@ inline fn request<F>(fd: i32, date: const u8[:]) {
                 k++;
             }
             let hdrs = if line_end >= 0 { rem[line_end + 2 .. hb] } else { rem[hb..hb] };
-            let ka = req.keep_alive != 0;
+            let ka = !tick_pending && req.keep_alive != 0;
             var ctx = make_ctx(method, full_path, body, hdrs, ka, fd, date,
                                res_buf, tmp_buf, dom_buf, dstr_buf);
+            if tick_pending {
+                ctx.handled = true;
+                ctx.responded = true;
+                ctx.sent = true;
+            }
             request_run(ctx, tx_buf, date) { c => F(c); };
+            if tick_pending {
+                tick_pending = false;
+                break;
+            }
             if ctx.ws_upgraded_now {
                 // Handshake claimed this turn: stash pipelined tail as WS bytes.
                 honk_ws_finish(fd, rx_buf, cursor + req.consumed);
@@ -458,6 +510,8 @@ inline fn request<F>(fd: i32, date: const u8[:]) {
         }
     }
 
-    honk_conn_finish(fd, rx_buf, cursor, if close_conn { 1 } else { 0 });
-    assert(honk_debug_stack_top(rx_buf) == base_top);
+    if !is_tick {
+        honk_conn_finish(fd, rx_buf, cursor, if close_conn { 1 } else { 0 });
+        assert(honk_debug_stack_top(rx_buf) == base_top);
+    }
 }

@@ -221,6 +221,12 @@ inline fn deadline_exceeded(app: Ctx&) -> bool {
 
 // One request through the App DSL: runs F, resolves 504/405/404, emits Server-Timing.
 inline fn app_run<F>(ctx: Ctx&) {
+    if ctx.fd == -2 && ctx.method == "TICK" {
+        honk_deadline_begin_fd(-1);
+        F(ctx);
+        honk_deadline_end();
+        return;
+    }
     honk_deadline_begin_fd(ctx.fd);
     F(ctx);
     resolve_unhandled(ctx);
@@ -383,6 +389,7 @@ inline fn access_log(app: Ctx&) {
 
 // Post-route hook: finalizes 404/405 first so `app.status` reflects the final code.
 inline fn after<F>(app: Ctx&) {
+    if app.fd == -2 && app.method == "TICK" { return; }
     resolve_unhandled(app);
     F();
 }
@@ -1509,4 +1516,19 @@ inline fn stream_close_channel(channel: const u8[:]) {
 // Return count of active local subscribers in `channel`.
 inline fn stream_subscribers(channel: const u8[:]) -> i32 {
     return honk_stream_subscribers(channel);
+}
+
+// --- periodic event-loop tick ---
+
+// Configure periodic `app.on_tick()` interval in milliseconds (0 disables;
+// overrides $HONK_TICK_MS). Call before `honk::listen(...)`.
+inline fn set_tick_ms(ms: i64) {
+    g_tick_ms = if ms > 0 { ms } else { 0 };
+}
+
+// Run `F()` on each periodic event-loop tick (synthetic TICK turn, no HTTP/metrics).
+inline fn on_tick<F>(app: Ctx&) {
+    if app.fd == -2 && app.method == "TICK" {
+        F();
+    }
 }
